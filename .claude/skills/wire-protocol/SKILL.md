@@ -27,6 +27,11 @@ too old. Treat every change as a change to both programs.
 
 ## Compatibility rules
 
+**Until the server is first deployed, the protocol stays at v1** (see
+Decisions in `docs/architecture.md`): there are no users, so make
+incompatible changes in place and don't bump `PROTOCOL_VERSION`. The rules
+below apply from the first deployment on.
+
 - **Additive is compatible:** a new optional field (`#[serde(default)]`) or a
   new message the other side may ignore. No version bump.
 - **Everything else is incompatible:** renaming or removing a field or variant,

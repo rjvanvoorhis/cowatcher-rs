@@ -214,6 +214,10 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **`protocol` is a leaf crate of wire DTOs**, the one shared edge between the
   server and client WebSocket adapters. It depends on no workspace crate, so it
   can't leak domain types onto the wire, and `domain` stays serde-free.
+- **The protocol stays at v1 until the server is first deployed** (user
+  decision). There are no users yet, so incompatible changes are made in
+  place without bumping `PROTOCOL_VERSION`; the `wire-protocol` skill's
+  compatibility rules apply from the first deployment on.
 - **WebSocket with JSON messages** as the transport, tagged enums
   (`{"type": "...", ...}`), and a protocol version exchanged on connect. JSON
   because the messages are tiny and readable in logs; revisit only with a
