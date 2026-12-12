@@ -69,3 +69,36 @@ impl ServerInstant {
         Millis(self.0.saturating_sub(earlier.0))
     }
 }
+
+/// A reading of this client's monotonic clock, in milliseconds.
+///
+/// Only comparable with other `LocalInstant`s. Server readings are a
+/// different type, converted through a
+/// [`ClockOffset`](crate::clock::ClockOffset).
+///
+/// ```compile_fail
+/// use domain::time::{LocalInstant, ServerInstant};
+///
+/// // The two clocks don't mix.
+/// let _ = LocalInstant(1) == ServerInstant(1);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalInstant(pub u64);
+
+impl LocalInstant {
+    /// Time elapsed from `earlier` to `self`; zero if `earlier` is actually
+    /// later.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::time::{LocalInstant, Millis};
+    ///
+    /// assert_eq!(LocalInstant(10_000).saturating_since(LocalInstant(4_000)), Millis(6_000));
+    /// assert_eq!(LocalInstant(4_000).saturating_since(LocalInstant(10_000)), Millis(0));
+    /// ```
+    #[must_use]
+    pub const fn saturating_since(self, earlier: LocalInstant) -> Millis {
+        Millis(self.0.saturating_sub(earlier.0))
+    }
+}

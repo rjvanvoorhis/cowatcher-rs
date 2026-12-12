@@ -73,6 +73,11 @@ enum Decision<'a> {
         member: MemberId,
         fingerprint: Option<&'a str>,
     },
+    /// Answer a time-sync ping with the server clock.
+    Ping {
+        request_id: u64,
+        client_sent_ms: u64,
+    },
     /// Run the submit-intent use case.
     Intent {
         request_id: u64,
@@ -82,13 +87,20 @@ enum Decision<'a> {
     },
 }
 
-/// Decides what to do with a message: reply directly, create a room, or join one.
+/// Decides what to do with a message: reply directly, or run a use case.
 fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
-    let stay = state.clone();
-    Decision::Reply(match (state, message) {
-        (ConnState::AwaitingHello, ClientMessage::Hello { protocol_version })
-            if *protocol_version == PROTOCOL_VERSION =>
-        {
+    match state {
+        ConnState::AwaitingHello => decide_awaiting_hello(message),
+        ConnState::Ready => decide_ready(message),
+        ConnState::InRoom { code, member } => decide_in_room(code, *member, message),
+    }
+}
+
+/// The decision for a message before `hello`.
+fn decide_awaiting_hello(message: &ClientMessage) -> Decision<'_> {
+    let stay = ConnState::AwaitingHello;
+    Decision::Reply(match message {
+        ClientMessage::Hello { protocol_version } if *protocol_version == PROTOCOL_VERSION => {
             Step::reply(
                 ServerMessage::Welcome {
                     protocol_version: PROTOCOL_VERSION,
@@ -96,7 +108,7 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
                 ConnState::Ready,
             )
         }
-        (ConnState::AwaitingHello, ClientMessage::Hello { protocol_version }) => Step {
+        ClientMessage::Hello { protocol_version } => Step {
             reply: error(
                 None,
                 ErrorCode::UnsupportedVersion,
@@ -107,15 +119,13 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
             next: stay,
             close: true,
         },
-        (
-            ConnState::AwaitingHello,
-            ClientMessage::CreateRoom { request_id, .. }
-            | ClientMessage::JoinRoom { request_id, .. }
-            | ClientMessage::SelectMedia { request_id, .. }
-            | ClientMessage::Play { request_id }
-            | ClientMessage::Pause { request_id }
-            | ClientMessage::Seek { request_id, .. },
-        ) => Step::reply(
+        ClientMessage::CreateRoom { request_id, .. }
+        | ClientMessage::JoinRoom { request_id, .. }
+        | ClientMessage::SelectMedia { request_id, .. }
+        | ClientMessage::Play { request_id }
+        | ClientMessage::Pause { request_id }
+        | ClientMessage::Seek { request_id, .. }
+        | ClientMessage::TimePing { request_id, .. } => Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::HelloRequired,
@@ -123,56 +133,55 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
             ),
             stay,
         ),
-        (ConnState::Ready, ClientMessage::Hello { .. }) => Step::reply(
+    })
+}
+
+/// The decision for a message from a connection that said hello but is not in
+/// a room.
+fn decide_ready(message: &ClientMessage) -> Decision<'_> {
+    let stay = ConnState::Ready;
+    match message {
+        ClientMessage::Hello { .. } => Decision::Reply(Step::reply(
             error(None, ErrorCode::InvalidRequest, "hello already received"),
             stay,
-        ),
-        (ConnState::InRoom { code, member }, message) => {
-            return decide_in_room(code, *member, message);
-        }
-        (
-            ConnState::Ready,
-            ClientMessage::SelectMedia { request_id, .. }
-            | ClientMessage::Play { request_id }
-            | ClientMessage::Pause { request_id }
-            | ClientMessage::Seek { request_id, .. },
-        ) => Step::reply(
+        )),
+        ClientMessage::SelectMedia { request_id, .. }
+        | ClientMessage::Play { request_id }
+        | ClientMessage::Pause { request_id }
+        | ClientMessage::Seek { request_id, .. } => Decision::Reply(Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::NotInRoom,
                 "join or create a room first",
             ),
             stay,
-        ),
-        (
-            ConnState::Ready,
-            ClientMessage::JoinRoom {
-                request_id,
-                code,
-                display_name,
-            },
-        ) => {
-            return Decision::Join {
-                request_id: *request_id,
-                code: code.as_str(),
-                display_name: display_name.as_str(),
-            };
-        }
-        (
-            ConnState::Ready,
-            ClientMessage::CreateRoom {
-                request_id,
-                display_name,
-                media,
-            },
-        ) => {
-            return Decision::Create {
-                request_id: *request_id,
-                display_name: display_name.as_str(),
-                media: media.as_slice(),
-            };
-        }
-    })
+        )),
+        ClientMessage::TimePing {
+            request_id,
+            client_sent_ms,
+        } => Decision::Ping {
+            request_id: *request_id,
+            client_sent_ms: *client_sent_ms,
+        },
+        ClientMessage::JoinRoom {
+            request_id,
+            code,
+            display_name,
+        } => Decision::Join {
+            request_id: *request_id,
+            code: code.as_str(),
+            display_name: display_name.as_str(),
+        },
+        ClientMessage::CreateRoom {
+            request_id,
+            display_name,
+            media,
+        } => Decision::Create {
+            request_id: *request_id,
+            display_name: display_name.as_str(),
+            media: media.as_slice(),
+        },
+    }
 }
 
 /// The decision for a message from a member who is in a room.
@@ -220,6 +229,13 @@ fn decide_in_room<'a>(
             request_id,
             position_ms,
         } => intent(request_id, PlaybackIntent::Seek(Millis(*position_ms))),
+        ClientMessage::TimePing {
+            request_id,
+            client_sent_ms,
+        } => Decision::Ping {
+            request_id: *request_id,
+            client_sent_ms: *client_sent_ms,
+        },
     }
 }
 
@@ -459,6 +475,17 @@ where
 {
     match decide(state, message) {
         Decision::Reply(step) => step,
+        Decision::Ping {
+            request_id,
+            client_sent_ms,
+        } => Step::reply(
+            ServerMessage::TimePong {
+                request_id,
+                client_sent_ms,
+                server_ms: handlers.server_time.execute().0,
+            },
+            state.clone(),
+        ),
         Decision::Create {
             request_id,
             display_name,

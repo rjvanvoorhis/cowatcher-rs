@@ -5,4 +5,5 @@ pub mod join_room;
 pub mod leave_room;
 pub mod ports;
 pub mod select_media;
+pub mod server_time;
 pub mod submit_intent;

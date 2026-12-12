@@ -286,3 +286,29 @@ and adjust the `Handlers` construction.
 
 ## Routing log
 
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip (no
+  follow-ups). About 85k tokens, 17 tool uses, 1 min 40 s.
+- **Verification:**
+  - **Diff:** compared against `8c22dbe`. Only files in "Files to touch"
+    changed (8 modified, 2 new). No new `#[allow]`/`#[expect]`. The git
+    stash is empty: the implementer stashed temporarily to test step 4.1 on
+    its own, and restored everything.
+  - **Clock math:** matches the plan. `midpoint` and the conversions are in
+    `i128`, and both clamp helpers carry their invariant comments. `estimate`
+    uses `rev().min_by_key`. All six table rows are present.
+  - **`decide`:** now a three-arm state dispatch, and no `decide_*` has a
+    `_` arm.
+  - **Clock sharing:** `bin-server` shares one `Arc<MonotonicClock>` between
+    `SubmitIntent` and `ServerTime`, and the tests share one
+    `Arc<ManualClock>`.
+- **Checks, re-run by the verifier:** `scripts/check.sh` all pass, 173 tests
+  (up from 156). `adapter-ws-server --test rooms` run 3 times: 25/25 each
+  time. Acceptance checks 1–6 pass.
+- **Deviations:** one, accepted. To show a ping isn't broadcast, the
+  in-room test also pings from Bo and asserts Bo's next message is its own
+  pong (the plan didn't fix the exact assertion).
+- **Notes for next time:** this was the cheapest run so far (85k tokens).
+  Naming the `decide` split up front (the plan-003 lesson) worked: the split
+  went in first and was checked against the existing tests before the
+  feature was added. Exact doctest values and a boundary table left no room
+  to improvise.

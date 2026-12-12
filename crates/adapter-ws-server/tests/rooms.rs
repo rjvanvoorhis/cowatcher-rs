@@ -11,6 +11,7 @@ use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::server::select_media::SelectMedia;
+use app::server::server_time::ServerTime;
 use app::server::submit_intent::SubmitIntent;
 use app::testing::{InMemoryRooms, ManualClock, SequentialIds};
 use domain::time::{Millis, ServerInstant};
@@ -45,6 +46,7 @@ async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events),
+        server_time: ServerTime::new(clock.clone()),
     };
     let app = router(handlers);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -657,4 +659,47 @@ async fn playback_requires_a_room() {
     recv(&mut client).await;
     send(&mut client, &ClientMessage::Play { request_id: 2 }).await;
     expect_error(recv(&mut client).await, Some(2), &ErrorCode::NotInRoom);
+}
+
+fn ping(request_id: u64, client_sent_ms: u64) -> ClientMessage {
+    ClientMessage::TimePing {
+        request_id,
+        client_sent_ms,
+    }
+}
+
+fn pong(request_id: u64, client_sent_ms: u64, server_ms: u64) -> ServerMessage {
+    ServerMessage::TimePong {
+        request_id,
+        client_sent_ms,
+        server_ms,
+    }
+}
+
+#[tokio::test]
+async fn time_ping_before_hello() {
+    let (addr, _rooms) = start().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &ping(9, 1_000)).await;
+    expect_error(recv(&mut client).await, Some(9), &ErrorCode::HelloRequired);
+}
+
+#[tokio::test]
+async fn time_ping_when_ready() {
+    let (addr, _rooms) = start().await;
+    let mut client = ready(addr).await;
+    send(&mut client, &ping(9, 1_000)).await;
+    assert_eq!(recv(&mut client).await, pong(9, 1_000, 50_000));
+}
+
+#[tokio::test]
+async fn time_ping_in_room_follows_clock() {
+    let (addr, _rooms, clock) = start_with_clock().await;
+    let (mut ana, mut bo) = room_with_item(addr).await;
+    clock.advance(Millis(120));
+    send(&mut ana, &ping(9, 1_000)).await;
+    assert_eq!(recv(&mut ana).await, pong(9, 1_000, 50_120));
+    // A ping is never broadcast: bo's next message is its own reply.
+    send(&mut bo, &ping(10, 2_000)).await;
+    assert_eq!(recv(&mut bo).await, pong(10, 2_000, 50_120));
 }

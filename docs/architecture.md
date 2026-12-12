@@ -1,7 +1,7 @@
 # Architecture
 
 Status key: **[done]** implemented, **[next]** planned for the first pass,
-**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003); the
+**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -13,7 +13,7 @@ code wins when the two disagree, and the disagreement is recorded here.
 | Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done) |
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [next] |
-| Server | Timing | `ServerTime` [next] (answer a time-sync ping with the server clock) |
+| Server | Timing | `ServerTime` [done] (answer a time-sync ping with the server clock) |
 | Client | Session | `CreateRoom` [next], `JoinRoom` [next], `LeaveRoom` [next] (through the `SessionGateway` port) |
 | Client | Media | `VerifyMedia` [next] (fingerprint the local file and compare it with the room's) |
 | Client | Playback | `RequestPlay`/`RequestPause`/`RequestSeek` [next] (user intent -> server), `ApplyRoomState` [next] (server state -> local player), `HandlePlayerEvent` [next] (local player event -> intent, unless it is an echo), `CorrectDrift` [next] (periodic check against the room state) |
@@ -37,10 +37,10 @@ from positions (what id generators use). `MemberId(u64)`. Both minted outside
 **Member** [done]: `domain::member`. `DisplayName` (trimmed, non-empty, no
 control characters, at most 32 chars); `Member { id, name }` is plain data.
 
-**Millis / time** [done: `Millis`, `ServerInstant`; next: `LocalInstant`]:
+**Millis / time** [done]:
 `domain::time`. Media positions and lengths are `Millis(u64)` from the start of
 the media. Clock readings are separate types per clock, so they can't be mixed
-by accident: `ServerInstant(u64)` (server clock, ms) and, still to come,
+by accident: `ServerInstant(u64)` (server clock, ms) and
 `LocalInstant(u64)` (a client's monotonic clock, ms). Converting one to the
 other requires a `ClockOffset`. `ServerInstant::saturating_since` gives elapsed
 `Millis`, zero when the "earlier" instant is actually later.
@@ -93,9 +93,13 @@ sent_at: ServerInstant }` copies the author's name so history survives the
 author leaving. `ChatHistory` keeps the last `CHAT_HISTORY_CAPACITY` (500)
 messages; `ChatSeq` starts at 1 and never resets or repeats.
 
-**ClockOffset** [next]: estimated `server - local` offset plus its uncertainty,
-from NTP-style ping samples. `ClockOffset::estimate(samples)` is pure: it picks
-the lowest-round-trip samples.
+**ClockOffset** [done]: `domain::clock`. A `TimeSample { sent: LocalInstant,
+server: ServerInstant, received: LocalInstant }` (`ReceivedBeforeSent` if
+received < sent) gives a `ClockOffset { offset_ms: i64, uncertainty }`:
+server stamp minus the send/receive midpoint, uncertainty half the round
+trip rounded up. `ClockOffset::estimate(samples)` is pure: the
+lowest-round-trip sample, the later one on a tie. `to_server`/`to_local`
+convert, saturating at 0 and `u64::MAX`.
 
 **Correction** [next]: the client's pure decision of what to do to the local
 player given the room's state, the clock offset, and the player's reported
@@ -192,12 +196,14 @@ in-process cache). A persistent store would be its own adapter.
   request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`,
   `join_room { request_id, code, display_name }`, and, once in a room,
   `select_media { request_id, fingerprint | null }` (host only),
+  `time_ping { request_id, client_sent_ms }` (any time after `hello`),
   `play { request_id }`, `pause { request_id }`, `seek { request_id,
   position_ms }`.
 - **Server to client:** `welcome { protocol_version }`, `room_created {
   request_id, member_id, room }` (a full `RoomSnapshot`: code, host, revision,
   members, media, active with playback, chat), `room_joined { request_id,
-  member_id, room }`, `accepted { request_id, revision }` (for media
+  member_id, room }`, `time_pong { request_id, client_sent_ms, server_ms }`,
+  `accepted { request_id, revision }` (for media
   selection and intents, including no-ops), and `error { request_id, code,
   message }`.
 - **Broadcasts** (no `request_id`): `member_joined { revision, member }` and
@@ -319,6 +325,14 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   channel close and leaves the room normally. An unbounded queue would let
   one stalled client grow memory without limit, and `publish` must never
   block under the room lock.
+- **Time sync is Cristian's algorithm over one ping/pong** (plan 004): the
+  pong echoes `client_sent_ms` and carries one server stamp; the estimate
+  takes the lowest-round-trip sample. Averaging waits for measured jitter.
+  Pings work from `Ready` on, so a client can estimate before joining.
+  The offset is a signed `i64` (the server's process-relative clock is
+  usually far behind a client's), computed in `i128`. `ServerTime` and
+  `SubmitIntent` share one clock instance (`Arc<MonotonicClock>`), so pongs
+  and `Playing` anchors have the same origin.
 - **Playback requests get `accepted` plus the same `playback_changed`
   broadcast everyone gets** (user decision, plan 003), so clients apply
   every state change through one code path. The reply always precedes the

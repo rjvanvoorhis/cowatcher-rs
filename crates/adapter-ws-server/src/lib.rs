@@ -12,6 +12,7 @@ use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::server::ports::{IdGenerator, RoomRepository, ServerClock};
 use app::server::select_media::SelectMedia;
+use app::server::server_time::ServerTime;
 use app::server::submit_intent::SubmitIntent;
 use axum::Router;
 use axum::extract::State;
@@ -27,6 +28,7 @@ pub struct Handlers<R, I, C> {
     pub leave_room: LeaveRoom<R, Arc<Broadcaster>>,
     pub select_media: SelectMedia<R, Arc<Broadcaster>>,
     pub submit_intent: SubmitIntent<R, C, Arc<Broadcaster>>,
+    pub server_time: ServerTime<C>,
 }
 
 /// Builds the router with the `/ws` WebSocket route.

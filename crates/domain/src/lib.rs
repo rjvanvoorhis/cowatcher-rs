@@ -4,6 +4,7 @@
 //! reads, no id or random generation. See `docs/architecture.md`.
 
 pub mod chat;
+pub mod clock;
 pub mod ids;
 pub mod media;
 pub mod member;

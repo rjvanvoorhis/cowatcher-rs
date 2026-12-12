@@ -42,6 +42,11 @@ pub enum ClientMessage {
         request_id: u64,
         position_ms: u64,
     },
+    /// Time-sync ping; the pong echoes `client_sent_ms`.
+    TimePing {
+        request_id: u64,
+        client_sent_ms: u64,
+    },
 }
 
 /// Messages the server sends.
@@ -77,6 +82,11 @@ pub enum ServerMessage {
     PlaybackChanged {
         revision: u64,
         active: Option<ActiveMediaDto>,
+    },
+    TimePong {
+        request_id: u64,
+        client_sent_ms: u64,
+        server_ms: u64,
     },
     Error {
         request_id: Option<u64>,
@@ -367,6 +377,25 @@ mod tests {
                 position_ms: 60_000,
             },
             r#"{"type":"seek","request_id":8,"position_ms":60000}"#,
+        );
+    }
+
+    #[test]
+    fn time_ping_and_pong() {
+        assert_wire(
+            &ClientMessage::TimePing {
+                request_id: 9,
+                client_sent_ms: 1_000,
+            },
+            r#"{"type":"time_ping","request_id":9,"client_sent_ms":1000}"#,
+        );
+        assert_wire(
+            &ServerMessage::TimePong {
+                request_id: 9,
+                client_sent_ms: 1_000,
+                server_ms: 50_120,
+            },
+            r#"{"type":"time_pong","request_id":9,"client_sent_ms":1000,"server_ms":50120}"#,
         );
     }
 
