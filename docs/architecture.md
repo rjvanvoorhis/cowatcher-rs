@@ -5,6 +5,26 @@ Status key: **[done]** implemented, **[next]** planned for the first pass,
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
+## Users and deployment
+
+User-stated context that drives the client and hosting decisions:
+- **Two users:** the owner (host, on Linux) and their partner in New
+  Zealand (on Windows). Scale features (member and room limits, accounts)
+  never matter; reliability over a long-distance link does.
+- **Server:** the owner's Proxmox machine, inside an LXC container, as a
+  systemd service. It is exposed through **Tailscale Funnel**, which ends TLS
+  at `https://<machine>.<tailnet>.ts.net` and forwards to the server's plain
+  `ws://127.0.0.1:7878`. Clients connect to `wss://<machine>.<tailnet>.ts.net/ws`.
+  Funnel only serves ports 443, 8443, and 10000.
+- **Round trips of about 150–300 ms** between the two. Clock-offset
+  uncertainty is about half that, which drift thresholds must tolerate.
+- **The partner's setup must be minimal:** a zip with the client and
+  `mpv.exe`; unzip, double-click, and enter a name and room code. The server
+  URL (and the passphrase, once it exists) comes preconfigured. An unsigned
+  executable's one-time SmartScreen prompt is accepted.
+- **Media:** one user shares the exact file with the other, so copies are
+  byte-identical.
+
 ## Behaviors
 
 | Side | Area | Use cases |
@@ -178,9 +198,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`) | client | [next] |
-| `adapter-player-mpv` (drives mpv over its JSON IPC socket; implements `MediaPlayer`) | client | [next], pending open question 1 |
+| `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [next] |
 | `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
-| `adapter-ui-<tech>` (client UI; driving adapter) | client | [later], pending open question 2 |
+| `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
 | `bin-client` | client | [next] |
 
@@ -355,27 +375,44 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   LLM's context. For the same reason `CLAUDE.md` no longer imports this file:
   it is read on demand.
 
+- **The client is mpv in its own window plus an `egui`/`eframe` window**
+  (user decision). mpv is portable on Windows (no installer, so it ships in
+  the zip), plays nearly everything, and reports pause, seek, and position
+  over JSON IPC. Chat can also be drawn over the video with mpv's
+  `show-text`, so it stays visible in fullscreen. `egui` gives one native
+  executable per platform with no runtime to install. Embedding the video in
+  the app window (mpv's `--wid` or libmpv) is deferred: much more platform
+  work for little gain with two users.
+- **Client targets: Linux and Windows** (user decision). Windows builds are
+  cross-compiled (`x86_64-pc-windows-gnu`) or built in CI, and packaged as a
+  zip with `mpv.exe`.
+- **Media fingerprint: file size plus a hash of sampled chunks** (user
+  decision: shared, byte-identical copies). Hashing the full file would be
+  slow on multi-GB files, and identical copies make sampling safe. A
+  mismatch blocks playing that item with a clear message rather than warning,
+  because with identical copies a mismatch means the wrong file.
+
 ## Open questions
 
-1. **Media player.** Recommendation: drive `mpv` as a separate window over its
-   JSON IPC socket (`--input-ipc-server`). It plays nearly every format, reports
-   position and pause/seek events, and needs no native bindings. Alternatives:
-   embed libmpv or GStreamer in the client window (more integrated, much more
-   platform work). The `MediaPlayer` port keeps this swappable.
-2. **Client UI technology.** Options: a desktop GUI (`egui`/`eframe`, `iced`,
-   or Tauri) beside an mpv window, or a terminal UI (`ratatui`) for room and
-   chat with mpv for video. Affects only `adapter-ui-*` and `bin-client`.
+1. ~~Media player~~ Answered: mpv in its own window, driven over JSON IPC
+   (see Decisions).
+2. ~~Client UI technology~~ Answered: `egui`/`eframe` (see Decisions).
 3. ~~Who may control playback?~~ Answered: everyone controls playback; only
    the host manages media (see Decisions).
 4. **Stale intents.** When `based_on` is older than the room's revision, apply
    anyway (last writer wins), or reject and let the client re-decide?
-5. **Fingerprint.** Full-file hash (slow for multi-GB files) vs size + duration
-   + hash of sampled chunks. Mismatch: refuse to join, or warn and allow?
-6. **Reconnecting.** An empty room now closes immediately. Should a dropped
+5. ~~Fingerprint~~ Answered: copies are byte-identical, so the check is
+   strict, with size plus a hash of sampled chunks (see Decisions).
+6. **Reconnecting** (raised in priority: the link to New Zealand will drop
+   now and then). An empty room now closes immediately. Should a dropped
    client be able to rejoin as the same member (a reconnect token, and a grace
    period before a room with only disconnected members closes)?
 7. **Waiting for everyone.** Should play wait until every member has loaded the
    media / buffered (a "ready" barrier), or start immediately?
 8. ~~Chat history~~ Answered: the last 500 messages, in memory.
-9. **Hosting and security.** Where does the server run (one person's machine,
-   a VPS)? TLS (`wss://`) and room-code guessing limits follow from that.
+9. **Hosting and security.** Partly answered: Proxmox LXC behind Tailscale
+   Funnel, which provides TLS (see Users and deployment). Still open: Funnel
+   is public, and `ts.net` hostnames appear in certificate-transparency logs,
+   so scanners will find the server. Recommendation: one server-wide
+   passphrase (a `COWATCHER_*` setting on the server, preconfigured in the
+   client), checked at `hello`, before the first deployment.
