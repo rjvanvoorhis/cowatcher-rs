@@ -419,3 +419,38 @@ MonotonicClock::new(), events.clone())`, and adjust the existing
 
 ## Routing log
 
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip (no
+  follow-ups). About 127k tokens, 25 tool uses, 3 min 15 s.
+- **Verification:**
+  - **Diff:** compared against `9aa4b19`. Only files in "Files to touch"
+    changed (11 modified, 3 new). No new `#[allow]`/`#[expect]`.
+  - **Domain:** `Room::apply` matches the sketch: check order, no-op
+    detection by state equality, and `bump` after the last use of `active`.
+  - **App:** both use cases read the clock (intents) and publish inside the
+    `update` closure, and publish only when the revision moved.
+  - **Adapter:** the result mapping matches the plan's table.
+  - **Layers:** no domain types in `protocol`. No business rules in the
+    adapter (decisions stay in `Room`). Only `ServerInstant` is used; there
+    is no client clock yet.
+- **Checks, re-run by the verifier:** `scripts/check.sh` all pass, 156 tests
+  (up from 130). `adapter-ws-server --test rooms` run 5 times: 22/22 each
+  time. Acceptance checks 1–6 pass.
+- **Deviations, all accepted:**
+  1. `decide` was split into `decide`/`decide_in_room`, and the dispatch
+     moved out of `run` into `handle_message`, because clippy
+     `too_many_lines` fired. They were restructured rather than allowed,
+     and `decide_in_room` still matches every message explicitly, so a new
+     message remains a compile error.
+  2. A private adapter `RoomOutcomeError` bridges the identical
+     `SelectMediaError` and `SubmitIntentError` shapes. Its `Display` is
+     written by hand, because the adapter has no `thiserror` and
+     `Cargo.toml` was off-limits. Good restraint.
+  3. `ManualClock::advance` uses `AtomicU64::try_update`, since the
+     toolchain deprecates `fetch_update`.
+  4. An extra doctest on `PlaybackIntent`.
+- **Notes for next time:** the plan didn't foresee that `decide` would cross
+  clippy's 100-line limit. Future plans that add messages should expect
+  `decide` to grow and say where to split it. Tokens per line were similar
+  to plan 002 (about 127k for a slightly larger diff). The extra glue error
+  type suggests the server use-case errors could share one
+  `RoomUseCaseError` in `app`; consider it when chat adds a third.

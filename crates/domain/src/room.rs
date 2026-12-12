@@ -4,7 +4,7 @@ use crate::chat::{CHAT_HISTORY_CAPACITY, ChatHistory, ChatMessage, ChatText};
 use crate::ids::{MemberId, RoomCode};
 use crate::media::{MediaFingerprint, MediaItem};
 use crate::member::Member;
-use crate::playback::{PlaybackError, PlaybackState};
+use crate::playback::{PlaybackError, PlaybackIntent, PlaybackState};
 use crate::time::{Millis, ServerInstant};
 use std::collections::HashSet;
 use std::fmt;
@@ -84,6 +84,8 @@ pub enum RoomError {
     TooManyMedia { max: usize },
     #[error("media {0} is not in the room")]
     UnknownMedia(MediaFingerprint),
+    #[error("no media is active")]
+    NoActiveMedia,
     #[error(transparent)]
     Playback(#[from] PlaybackError),
 }
@@ -449,6 +451,104 @@ impl Room {
         Ok(())
     }
 
+    /// Applies a member's playback intent to the active item at server time
+    /// `now`. Any member may do this. The revision goes up only if the
+    /// playback state actually changed; a repeated intent is accepted and
+    /// changes nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::playback::{Phase, PlaybackIntent};
+    /// use domain::room::{Revision, Room};
+    /// use domain::time::{Millis, ServerInstant};
+    ///
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let fp = MediaFingerprint::parse("a")?;
+    /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("T")?, Millis(90_000))?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, vec![item])?;
+    /// room.select_media(MemberId(1), Some(&fp))?;
+    /// assert_eq!(room.revision(), Revision(1));
+    ///
+    /// room.apply(MemberId(1), PlaybackIntent::Play, ServerInstant(1_000))?;
+    /// let active = room.active().expect("selected");
+    /// assert_eq!(
+    ///     active.playback().phase(),
+    ///     Phase::Playing { from: Millis(0), since: ServerInstant(1_000) },
+    /// );
+    /// assert_eq!(room.revision(), Revision(2));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`RoomError::NotAMember`], then [`RoomError::NoActiveMedia`], then
+    /// [`RoomError::Playback`] (`AtEnd`, `PastEnd`); the room is unchanged:
+    ///
+    /// ```
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::playback::{PlaybackError, PlaybackIntent};
+    /// use domain::room::{Room, RoomError};
+    /// use domain::time::{Millis, ServerInstant};
+    ///
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let fp = MediaFingerprint::parse("a")?;
+    /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("T")?, Millis(90_000))?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, vec![item])?;
+    /// let now = ServerInstant(1_000);
+    ///
+    /// let before = room.clone();
+    /// assert_eq!(
+    ///     room.apply(MemberId(9), PlaybackIntent::Play, now),
+    ///     Err(RoomError::NotAMember(MemberId(9))),
+    /// );
+    /// assert_eq!(
+    ///     room.apply(MemberId(1), PlaybackIntent::Play, now),
+    ///     Err(RoomError::NoActiveMedia),
+    /// );
+    /// assert_eq!(room, before);
+    ///
+    /// room.select_media(MemberId(1), Some(&fp))?;
+    /// let before = room.clone();
+    /// assert!(matches!(
+    ///     room.apply(MemberId(1), PlaybackIntent::Seek(Millis(90_001)), now),
+    ///     Err(RoomError::Playback(PlaybackError::PastEnd { .. })),
+    /// ));
+    /// assert_eq!(room.revision(), before.revision());
+    /// assert_eq!(room.active(), before.active());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn apply(
+        &mut self,
+        by: MemberId,
+        intent: PlaybackIntent,
+        now: ServerInstant,
+    ) -> Result<(), RoomError> {
+        if !self.is_member(by) {
+            return Err(RoomError::NotAMember(by));
+        }
+        let Some(active) = self.active.as_mut() else {
+            return Err(RoomError::NoActiveMedia);
+        };
+        let mut next = active.playback;
+        match intent {
+            PlaybackIntent::Play => next.play(now)?,
+            PlaybackIntent::Pause => next.pause(now),
+            PlaybackIntent::Seek(to) => next.seek(to, now)?,
+        }
+        if next == active.playback {
+            return Ok(());
+        }
+        active.playback = next;
+        self.bump();
+        Ok(())
+    }
+
     /// Records a chat message from a member. Does not bump the revision.
     ///
     /// # Examples
@@ -584,6 +684,65 @@ mod tests {
 
     fn room() -> Room {
         Room::create(code(), member(1, "Ana"), vec![item("a")]).unwrap()
+    }
+
+    #[test]
+    fn apply_noops_leave_revision() {
+        let fp = MediaFingerprint::parse("a").unwrap();
+        let ana = MemberId(1);
+        let t = |ms| ServerInstant(ms);
+        // (name, setup intents applied at t(100), intent, now, revision should change)
+        let cases: Vec<(
+            &str,
+            Vec<PlaybackIntent>,
+            PlaybackIntent,
+            ServerInstant,
+            bool,
+        )> = vec![
+            (
+                "pause while paused",
+                vec![],
+                PlaybackIntent::Pause,
+                t(200),
+                false,
+            ),
+            (
+                "play while playing",
+                vec![PlaybackIntent::Play],
+                PlaybackIntent::Play,
+                t(200),
+                false,
+            ),
+            (
+                "seek to current paused position",
+                vec![],
+                PlaybackIntent::Seek(Millis(0)),
+                t(200),
+                false,
+            ),
+            (
+                "seek to same position while playing moves the anchor",
+                vec![PlaybackIntent::Play],
+                PlaybackIntent::Seek(Millis(0)),
+                t(200),
+                true,
+            ),
+        ];
+        for (name, setup, intent, now, changes) in cases {
+            let mut room = room();
+            room.select_media(ana, Some(&fp)).unwrap();
+            for s in setup {
+                room.apply(ana, s, t(100)).unwrap();
+            }
+            let before = room.revision();
+            room.apply(ana, intent, now).unwrap();
+            let expected = if changes {
+                Revision(before.0 + 1)
+            } else {
+                before
+            };
+            assert_eq!(room.revision(), expected, "{name}");
+        }
     }
 
     #[test]

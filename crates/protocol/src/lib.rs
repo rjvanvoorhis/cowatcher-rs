@@ -27,6 +27,21 @@ pub enum ClientMessage {
         code: String,
         display_name: String,
     },
+    /// `fingerprint: null` clears the active item.
+    SelectMedia {
+        request_id: u64,
+        fingerprint: Option<String>,
+    },
+    Play {
+        request_id: u64,
+    },
+    Pause {
+        request_id: u64,
+    },
+    Seek {
+        request_id: u64,
+        position_ms: u64,
+    },
 }
 
 /// Messages the server sends.
@@ -55,6 +70,14 @@ pub enum ServerMessage {
         member_id: u64,
         host: u64,
     },
+    Accepted {
+        request_id: u64,
+        revision: u64,
+    },
+    PlaybackChanged {
+        revision: u64,
+        active: Option<ActiveMediaDto>,
+    },
     Error {
         request_id: Option<u64>,
         code: ErrorCode,
@@ -73,6 +96,9 @@ pub enum ErrorCode {
     AlreadyInRoom,
     RoomNotFound,
     RoomFull,
+    NotInRoom,
+    NotHost,
+    NoActiveMedia,
     Internal,
 }
 
@@ -305,6 +331,96 @@ mod tests {
             },
             r#"{"type":"error","request_id":null,"code":"hello_required","message":"send hello first"}"#,
         );
+    }
+
+    #[test]
+    fn select_media() {
+        assert_wire(
+            &ClientMessage::SelectMedia {
+                request_id: 4,
+                fingerprint: Some("sha256:abc".into()),
+            },
+            r#"{"type":"select_media","request_id":4,"fingerprint":"sha256:abc"}"#,
+        );
+        assert_wire(
+            &ClientMessage::SelectMedia {
+                request_id: 5,
+                fingerprint: None,
+            },
+            r#"{"type":"select_media","request_id":5,"fingerprint":null}"#,
+        );
+    }
+
+    #[test]
+    fn play_pause_seek() {
+        assert_wire(
+            &ClientMessage::Play { request_id: 6 },
+            r#"{"type":"play","request_id":6}"#,
+        );
+        assert_wire(
+            &ClientMessage::Pause { request_id: 7 },
+            r#"{"type":"pause","request_id":7}"#,
+        );
+        assert_wire(
+            &ClientMessage::Seek {
+                request_id: 8,
+                position_ms: 60_000,
+            },
+            r#"{"type":"seek","request_id":8,"position_ms":60000}"#,
+        );
+    }
+
+    #[test]
+    fn accepted() {
+        assert_wire(
+            &ServerMessage::Accepted {
+                request_id: 6,
+                revision: 4,
+            },
+            r#"{"type":"accepted","request_id":6,"revision":4}"#,
+        );
+    }
+
+    #[test]
+    fn playback_changed() {
+        assert_wire(
+            &ServerMessage::PlaybackChanged {
+                revision: 4,
+                active: Some(ActiveMediaDto {
+                    fingerprint: "sha256:abc".into(),
+                    playback: PlaybackDto::Playing {
+                        from_ms: 0,
+                        since_server_ms: 51_234,
+                    },
+                }),
+            },
+            r#"{"type":"playback_changed","revision":4,"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":0,"since_server_ms":51234}}}"#,
+        );
+        assert_wire(
+            &ServerMessage::PlaybackChanged {
+                revision: 5,
+                active: None,
+            },
+            r#"{"type":"playback_changed","revision":5,"active":null}"#,
+        );
+    }
+
+    #[test]
+    fn playback_error_codes() {
+        for (code, wire) in [
+            (ErrorCode::NotInRoom, "not_in_room"),
+            (ErrorCode::NotHost, "not_host"),
+            (ErrorCode::NoActiveMedia, "no_active_media"),
+        ] {
+            assert_wire(
+                &ServerMessage::Error {
+                    request_id: Some(1),
+                    code,
+                    message: "m".into(),
+                },
+                &format!(r#"{{"type":"error","request_id":1,"code":"{wire}","message":"m"}}"#),
+            );
+        }
     }
 
     #[test]

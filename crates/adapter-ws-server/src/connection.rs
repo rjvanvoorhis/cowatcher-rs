@@ -4,11 +4,16 @@ use crate::mapping::{media_from_dto, snapshot};
 use crate::{EVENT_BUFFER, Handlers};
 use app::server::create_room::{CreateRoomError, CreateRoomRequest};
 use app::server::join_room::{JoinRoomError, JoinRoomRequest};
-use app::server::ports::{IdGenerator, RepositoryError, RoomRepository};
+use app::server::ports::{IdGenerator, RepositoryError, RoomRepository, ServerClock};
+use app::server::select_media::SelectMediaError;
+use app::server::submit_intent::SubmitIntentError;
 use axum::extract::ws::{Message, WebSocket};
 use domain::ids::{MemberId, RoomCode};
+use domain::media::MediaFingerprint;
 use domain::member::DisplayName;
-use domain::room::{Departure, RoomError};
+use domain::playback::PlaybackIntent;
+use domain::room::{Departure, Revision, RoomError};
+use domain::time::Millis;
 use protocol::{ClientMessage, ErrorCode, MediaItemDto, PROTOCOL_VERSION, ServerMessage};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -61,6 +66,20 @@ enum Decision<'a> {
         code: &'a str,
         display_name: &'a str,
     },
+    /// Run the select-media use case.
+    Select {
+        request_id: u64,
+        code: RoomCode,
+        member: MemberId,
+        fingerprint: Option<&'a str>,
+    },
+    /// Run the submit-intent use case.
+    Intent {
+        request_id: u64,
+        code: RoomCode,
+        member: MemberId,
+        intent: PlaybackIntent,
+    },
 }
 
 /// Decides what to do with a message: reply directly, create a room, or join one.
@@ -91,7 +110,11 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
         (
             ConnState::AwaitingHello,
             ClientMessage::CreateRoom { request_id, .. }
-            | ClientMessage::JoinRoom { request_id, .. },
+            | ClientMessage::JoinRoom { request_id, .. }
+            | ClientMessage::SelectMedia { request_id, .. }
+            | ClientMessage::Play { request_id }
+            | ClientMessage::Pause { request_id }
+            | ClientMessage::Seek { request_id, .. },
         ) => Step::reply(
             error(
                 Some(*request_id),
@@ -100,19 +123,24 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
             ),
             stay,
         ),
-        (_, ClientMessage::Hello { .. }) => Step::reply(
+        (ConnState::Ready, ClientMessage::Hello { .. }) => Step::reply(
             error(None, ErrorCode::InvalidRequest, "hello already received"),
             stay,
         ),
+        (ConnState::InRoom { code, member }, message) => {
+            return decide_in_room(code, *member, message);
+        }
         (
-            ConnState::InRoom { .. },
-            ClientMessage::CreateRoom { request_id, .. }
-            | ClientMessage::JoinRoom { request_id, .. },
+            ConnState::Ready,
+            ClientMessage::SelectMedia { request_id, .. }
+            | ClientMessage::Play { request_id }
+            | ClientMessage::Pause { request_id }
+            | ClientMessage::Seek { request_id, .. },
         ) => Step::reply(
             error(
                 Some(*request_id),
-                ErrorCode::AlreadyInRoom,
-                "leave the current room first",
+                ErrorCode::NotInRoom,
+                "join or create a room first",
             ),
             stay,
         ),
@@ -147,6 +175,54 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
     })
 }
 
+/// The decision for a message from a member who is in a room.
+fn decide_in_room<'a>(
+    code: &RoomCode,
+    member: MemberId,
+    message: &'a ClientMessage,
+) -> Decision<'a> {
+    let stay = ConnState::InRoom {
+        code: code.clone(),
+        member,
+    };
+    let intent = |request_id: &u64, intent| Decision::Intent {
+        request_id: *request_id,
+        code: code.clone(),
+        member,
+        intent,
+    };
+    match message {
+        ClientMessage::Hello { .. } => Decision::Reply(Step::reply(
+            error(None, ErrorCode::InvalidRequest, "hello already received"),
+            stay,
+        )),
+        ClientMessage::CreateRoom { request_id, .. }
+        | ClientMessage::JoinRoom { request_id, .. } => Decision::Reply(Step::reply(
+            error(
+                Some(*request_id),
+                ErrorCode::AlreadyInRoom,
+                "leave the current room first",
+            ),
+            stay,
+        )),
+        ClientMessage::SelectMedia {
+            request_id,
+            fingerprint,
+        } => Decision::Select {
+            request_id: *request_id,
+            code: code.clone(),
+            member,
+            fingerprint: fingerprint.as_deref(),
+        },
+        ClientMessage::Play { request_id } => intent(request_id, PlaybackIntent::Play),
+        ClientMessage::Pause { request_id } => intent(request_id, PlaybackIntent::Pause),
+        ClientMessage::Seek {
+            request_id,
+            position_ms,
+        } => intent(request_id, PlaybackIntent::Seek(Millis(*position_ms))),
+    }
+}
+
 fn parse_create(display_name: &str, media: &[MediaItemDto]) -> Result<CreateRoomRequest, String> {
     let host_name = DisplayName::parse(display_name).map_err(|e| e.to_string())?;
     let media = media
@@ -157,8 +233,8 @@ fn parse_create(display_name: &str, media: &[MediaItemDto]) -> Result<CreateRoom
     Ok(CreateRoomRequest { host_name, media })
 }
 
-async fn create<R, I>(
-    handlers: &Handlers<R, I>,
+async fn create<R, I, C>(
+    handlers: &Handlers<R, I, C>,
     request_id: u64,
     display_name: &str,
     media: &[MediaItemDto],
@@ -167,6 +243,7 @@ async fn create<R, I>(
 where
     R: RoomRepository + Send + Sync,
     I: IdGenerator + Send + Sync,
+    C: ServerClock + Send + Sync,
 {
     let request = match parse_create(display_name, media) {
         Ok(request) => request,
@@ -207,8 +284,8 @@ where
     }
 }
 
-async fn join<R, I>(
-    handlers: &Handlers<R, I>,
+async fn join<R, I, C>(
+    handlers: &Handlers<R, I, C>,
     request_id: u64,
     code: &str,
     display_name: &str,
@@ -217,6 +294,7 @@ async fn join<R, I>(
 where
     R: RoomRepository + Send + Sync,
     I: IdGenerator + Send + Sync,
+    C: ServerClock + Send + Sync,
 {
     let parsed = RoomCode::parse(code)
         .map_err(|e| e.to_string())
@@ -268,6 +346,164 @@ where
     }
 }
 
+/// Maps a use case's room-level outcome to the reply to the requester.
+fn playback_reply(request_id: u64, outcome: Result<Revision, RoomOutcomeError>) -> ServerMessage {
+    match outcome {
+        Ok(revision) => ServerMessage::Accepted {
+            request_id,
+            revision: revision.0,
+        },
+        Err(RoomOutcomeError::Room(e @ RoomError::NotHost(_))) => {
+            error(Some(request_id), ErrorCode::NotHost, e.to_string())
+        }
+        Err(RoomOutcomeError::Room(e @ RoomError::NoActiveMedia)) => {
+            error(Some(request_id), ErrorCode::NoActiveMedia, e.to_string())
+        }
+        Err(RoomOutcomeError::Room(e @ (RoomError::UnknownMedia(_) | RoomError::Playback(_)))) => {
+            error(Some(request_id), ErrorCode::InvalidRequest, e.to_string())
+        }
+        Err(e) => {
+            tracing::error!("playback request failed: {e}");
+            error(Some(request_id), ErrorCode::Internal, "request failed")
+        }
+    }
+}
+
+/// The two use-case errors share one shape; this lets one function map both.
+#[derive(Debug)]
+enum RoomOutcomeError {
+    Room(RoomError),
+    Repository(RepositoryError),
+}
+
+impl std::fmt::Display for RoomOutcomeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RoomOutcomeError::Room(e) => e.fmt(f),
+            RoomOutcomeError::Repository(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<SelectMediaError> for RoomOutcomeError {
+    fn from(e: SelectMediaError) -> Self {
+        match e {
+            SelectMediaError::Room(e) => RoomOutcomeError::Room(e),
+            SelectMediaError::Repository(e) => RoomOutcomeError::Repository(e),
+        }
+    }
+}
+
+impl From<SubmitIntentError> for RoomOutcomeError {
+    fn from(e: SubmitIntentError) -> Self {
+        match e {
+            SubmitIntentError::Room(e) => RoomOutcomeError::Room(e),
+            SubmitIntentError::Repository(e) => RoomOutcomeError::Repository(e),
+        }
+    }
+}
+
+async fn select<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    request_id: u64,
+    code: &RoomCode,
+    member: MemberId,
+    fingerprint: Option<&str>,
+) -> ServerMessage
+where
+    R: RoomRepository + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    let fingerprint = match fingerprint.map(MediaFingerprint::parse).transpose() {
+        Ok(fingerprint) => fingerprint,
+        Err(e) => return error(Some(request_id), ErrorCode::InvalidRequest, e.to_string()),
+    };
+    let outcome = handlers
+        .select_media
+        .execute(code, member, fingerprint)
+        .await
+        .map_err(RoomOutcomeError::from);
+    playback_reply(request_id, outcome)
+}
+
+async fn intent<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    request_id: u64,
+    code: &RoomCode,
+    member: MemberId,
+    intent: PlaybackIntent,
+) -> ServerMessage
+where
+    R: RoomRepository + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    let outcome = handlers
+        .submit_intent
+        .execute(code, member, intent)
+        .await
+        .map_err(RoomOutcomeError::from);
+    playback_reply(request_id, outcome)
+}
+
+/// Runs the use case a parsed message calls for and builds the step to take.
+async fn handle_message<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    state: &ConnState,
+    events: &mut Option<mpsc::Receiver<ServerMessage>>,
+    message: &ClientMessage,
+) -> Step
+where
+    R: RoomRepository + Send + Sync,
+    I: IdGenerator + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    match decide(state, message) {
+        Decision::Reply(step) => step,
+        Decision::Create {
+            request_id,
+            display_name,
+            media,
+        } => {
+            let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+            let step = create(handlers, request_id, display_name, media, tx).await;
+            if matches!(step.next, ConnState::InRoom { .. }) {
+                *events = Some(rx);
+            }
+            step
+        }
+        Decision::Join {
+            request_id,
+            code,
+            display_name,
+        } => {
+            let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+            let step = join(handlers, request_id, code, display_name, tx).await;
+            if matches!(step.next, ConnState::InRoom { .. }) {
+                *events = Some(rx);
+            }
+            step
+        }
+        Decision::Select {
+            request_id,
+            code,
+            member,
+            fingerprint,
+        } => {
+            let reply = select(handlers, request_id, &code, member, fingerprint).await;
+            Step::reply(reply, state.clone())
+        }
+        Decision::Intent {
+            request_id,
+            code,
+            member,
+            intent: playback_intent,
+        } => {
+            let reply = intent(handlers, request_id, &code, member, playback_intent).await;
+            Step::reply(reply, state.clone())
+        }
+    }
+}
+
 /// What `run` woke up for.
 enum Input {
     Frame(Option<Result<Message, axum::Error>>),
@@ -289,10 +525,11 @@ async fn send(socket: &mut WebSocket, message: &ServerMessage) -> bool {
     }
 }
 
-pub async fn run<R, I>(mut socket: WebSocket, handlers: Arc<Handlers<R, I>>)
+pub async fn run<R, I, C>(mut socket: WebSocket, handlers: Arc<Handlers<R, I, C>>)
 where
     R: RoomRepository + Send + Sync + 'static,
     I: IdGenerator + Send + Sync + 'static,
+    C: ServerClock + Send + Sync + 'static,
 {
     let mut state = ConnState::AwaitingHello;
     let mut events: Option<mpsc::Receiver<ServerMessage>> = None;
@@ -331,33 +568,7 @@ where
                     error(None, ErrorCode::MalformedMessage, e.to_string()),
                     state.clone(),
                 ),
-                Ok(message) => match decide(&state, &message) {
-                    Decision::Reply(step) => step,
-                    Decision::Create {
-                        request_id,
-                        display_name,
-                        media,
-                    } => {
-                        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
-                        let step = create(&handlers, request_id, display_name, media, tx).await;
-                        if matches!(step.next, ConnState::InRoom { .. }) {
-                            events = Some(rx);
-                        }
-                        step
-                    }
-                    Decision::Join {
-                        request_id,
-                        code,
-                        display_name,
-                    } => {
-                        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
-                        let step = join(&handlers, request_id, code, display_name, tx).await;
-                        if matches!(step.next, ConnState::InRoom { .. }) {
-                            events = Some(rx);
-                        }
-                        step
-                    }
-                },
+                Ok(message) => handle_message(&handlers, &state, &mut events, &message).await,
             },
         };
         state = step.next;

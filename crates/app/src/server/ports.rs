@@ -2,7 +2,8 @@
 
 use domain::ids::{MemberId, RoomCode};
 use domain::member::Member;
-use domain::room::{Revision, Room};
+use domain::room::{ActiveMedia, Revision, Room};
+use domain::time::ServerInstant;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -29,6 +30,25 @@ impl<P: IdGenerator + Send + Sync> IdGenerator for Arc<P> {
     }
     fn member_id(&self) -> MemberId {
         (**self).member_id()
+    }
+}
+
+/// The server's clock, in integer milliseconds. Read it inside
+/// `RoomRepository::update` closures, so timestamps follow apply order.
+pub trait ServerClock {
+    /// The current server time.
+    fn now(&self) -> ServerInstant;
+}
+
+impl<P: ServerClock + Sync> ServerClock for &P {
+    fn now(&self) -> ServerInstant {
+        (**self).now()
+    }
+}
+
+impl<P: ServerClock + Send + Sync> ServerClock for Arc<P> {
+    fn now(&self) -> ServerInstant {
+        (**self).now()
     }
 }
 
@@ -110,6 +130,11 @@ pub enum RoomEvent {
     MemberLeft {
         member: MemberId,
         host: MemberId,
+        revision: Revision,
+    },
+    /// The active item or its playback changed; `active` is the new value.
+    PlaybackChanged {
+        active: Option<ActiveMedia>,
         revision: Revision,
     },
 }

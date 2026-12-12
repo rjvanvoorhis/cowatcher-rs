@@ -4,7 +4,7 @@ use app::server::ports::RoomEvent;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::Member;
 use domain::playback::Phase;
-use domain::room::Room;
+use domain::room::{ActiveMedia, Room};
 use domain::time::Millis;
 use protocol::{
     ActiveMediaDto, ChatMessageDto, MediaItemDto, MemberDto, PlaybackDto, RoomSnapshot,
@@ -50,6 +50,23 @@ pub fn event_message(event: &RoomEvent) -> ServerMessage {
             member_id: member.0,
             host: host.0,
         },
+        RoomEvent::PlaybackChanged { active, revision } => ServerMessage::PlaybackChanged {
+            revision: revision.0,
+            active: active.as_ref().map(active_to_dto),
+        },
+    }
+}
+
+fn active_to_dto(active: &ActiveMedia) -> ActiveMediaDto {
+    ActiveMediaDto {
+        fingerprint: active.fingerprint().to_string(),
+        playback: match active.playback().phase() {
+            Phase::Paused { at } => PlaybackDto::Paused { at_ms: at.0 },
+            Phase::Playing { from, since } => PlaybackDto::Playing {
+                from_ms: from.0,
+                since_server_ms: since.0,
+            },
+        },
     }
 }
 
@@ -60,16 +77,7 @@ pub fn snapshot(room: &Room) -> RoomSnapshot {
         revision: room.revision().0,
         members: room.members().iter().map(member_to_dto).collect(),
         media: room.media().iter().map(media_to_dto).collect(),
-        active: room.active().map(|a| ActiveMediaDto {
-            fingerprint: a.fingerprint().to_string(),
-            playback: match a.playback().phase() {
-                Phase::Paused { at } => PlaybackDto::Paused { at_ms: at.0 },
-                Phase::Playing { from, since } => PlaybackDto::Playing {
-                    from_ms: from.0,
-                    since_server_ms: since.0,
-                },
-            },
-        }),
+        active: room.active().map(active_to_dto),
         chat: room
             .chat()
             .messages()

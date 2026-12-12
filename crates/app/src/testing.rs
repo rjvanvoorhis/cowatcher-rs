@@ -4,10 +4,11 @@
 //! store: rooms are not meant to outlive the process.
 
 use crate::server::ports::{
-    AfterUpdate, IdGenerator, RepositoryError, RoomEvent, RoomEvents, RoomRepository,
+    AfterUpdate, IdGenerator, RepositoryError, RoomEvent, RoomEvents, RoomRepository, ServerClock,
 };
 use domain::ids::{MemberId, RoomCode};
 use domain::room::Room;
+use domain::time::{Millis, ServerInstant};
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, ready};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -188,6 +189,61 @@ impl IdGenerator for SequentialIds {
 
     fn member_id(&self) -> MemberId {
         MemberId(self.members.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// A clock that only moves when told to.
+///
+/// # Examples
+///
+/// ```
+/// use app::server::ports::ServerClock;
+/// use app::testing::ManualClock;
+/// use domain::time::{Millis, ServerInstant};
+///
+/// let clock = ManualClock::new(ServerInstant(50_000));
+/// assert_eq!(clock.now(), ServerInstant(50_000));
+/// clock.advance(Millis(250));
+/// assert_eq!(clock.now(), ServerInstant(50_250));
+/// clock.set(ServerInstant(7));
+/// assert_eq!(clock.now(), ServerInstant(7));
+/// clock.set(ServerInstant(u64::MAX));
+/// clock.advance(Millis(1)); // saturates
+/// assert_eq!(clock.now(), ServerInstant(u64::MAX));
+/// ```
+#[derive(Debug, Default)]
+pub struct ManualClock {
+    now: AtomicU64,
+}
+
+impl ManualClock {
+    /// A clock reading `start`.
+    #[must_use]
+    pub fn new(start: ServerInstant) -> Self {
+        ManualClock {
+            now: AtomicU64::new(start.0),
+        }
+    }
+
+    /// Moves the clock to `to`.
+    pub fn set(&self, to: ServerInstant) {
+        self.now.store(to.0, Ordering::SeqCst);
+    }
+
+    /// Moves the clock forward by `by`, saturating at the maximum.
+    pub fn advance(&self, by: Millis) {
+        // The closure always returns `Some`, so `try_update` cannot fail.
+        let _ = self
+            .now
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_add(by.0))
+            });
+    }
+}
+
+impl ServerClock for ManualClock {
+    fn now(&self) -> ServerInstant {
+        ServerInstant(self.now.load(Ordering::SeqCst))
     }
 }
 

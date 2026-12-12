@@ -19,6 +19,27 @@ pub enum Phase {
     Playing { from: Millis, since: ServerInstant },
 }
 
+/// What a member asks the room's playback to do.
+///
+/// # Examples
+///
+/// ```
+/// use domain::playback::PlaybackIntent;
+/// use domain::time::Millis;
+///
+/// assert_eq!(PlaybackIntent::Seek(Millis(5)), PlaybackIntent::Seek(Millis(5)));
+/// assert_ne!(PlaybackIntent::Play, PlaybackIntent::Pause);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackIntent {
+    /// Start or keep playing.
+    Play,
+    /// Stop where playback has reached.
+    Pause,
+    /// Jump to a position, keeping paused/playing.
+    Seek(Millis),
+}
+
 /// Why a playback state couldn't be built or changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PlaybackError {

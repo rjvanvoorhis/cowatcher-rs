@@ -1,7 +1,7 @@
 # Architecture
 
 Status key: **[done]** implemented, **[next]** planned for the first pass,
-**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002); the
+**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -10,8 +10,8 @@ code wins when the two disagree, and the disagreement is recorded here.
 | Side | Area | Use cases |
 |---|---|---|
 | Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [done] |
-| Server | Media | `AddMedia`, `SelectMedia` [next] (host only; the `Room` methods are done) |
-| Server | Playback | `SubmitIntent` [next] (play / pause / seek from a member, ordered into the room's state and broadcast) |
+| Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done) |
+| Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [next] |
 | Server | Timing | `ServerTime` [next] (answer a time-sync ping with the server clock) |
 | Client | Session | `CreateRoom` [next], `JoinRoom` [next], `LeaveRoom` [next] (through the `SessionGateway` port) |
@@ -80,10 +80,12 @@ the room's items), a `ChatHistory`, and a `Revision`.
 - `Revision` goes up by one on every accepted change to members, media, or the
   active item, and not for no-ops, errors, or chat. Every mutator leaves the
   room unchanged on error.
-- Playback intents (`Room::apply`) are not built yet; see `PlaybackIntent`.
+- `apply(by, intent, now)`: any member; `NoActiveMedia` if nothing is
+  selected; bumps the revision only if the playback state changed.
 
-**PlaybackIntent** [next]: what a member asks for: `Play | Pause | Seek(Millis)`,
-plus `based_on: Revision` (the state the member saw when it acted).
+**PlaybackIntent** [done]: `domain::playback`. What a member asks for:
+`Play | Pause | Seek(Millis)`. A `based_on: Revision` (the state the member
+saw when it acted) is deferred until open question 4 is decided.
 
 **Chat** [done]: `domain::chat`. `ChatText` (trimmed, non-empty, at most 2,000
 chars; newlines allowed). `ChatMessage { seq, author, author_name, text,
@@ -148,8 +150,9 @@ Server (`app::server::ports`):
   `app`; the WebSocket adapter's `Broadcaster` uses a bounded
   `mpsc::Sender<ServerMessage>`. `RoomEvent` is `MemberJoined { member,
   revision } | MemberLeft { member, host, revision }`.
-- A `ServerClock` [next] returning `ServerInstant`, once a use case reads the
-  time (chat, playback intents, time sync).
+- `ServerClock` [done]: sync `now() -> ServerInstant`, read inside `update`
+  closures. Fake: `app::testing::ManualClock`; production: `MonotonicClock`
+  in `bin-server` (ms since process start).
 
 Each port has forwarding impls for `&T` and `Arc<T>`. Fakes and the production
 in-memory store live in `app::testing` (`InMemoryRooms`, `SequentialIds`).
@@ -167,9 +170,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | Crate | Side | Status |
 |---|---|---|
 | `domain` | both | [done] (rooms, members, media, chat, playback) |
-| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`; client: [next] |
-| `protocol` | both | [done] v1: hello, create and join room, membership events |
-| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for creating, joining, and leaving |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`; client: [next] |
+| `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
+| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`) | client | [next] |
 | `adapter-player-mpv` (drives mpv over its JSON IPC socket; implements `MediaPlayer`) | client | [next], pending open question 1 |
 | `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
@@ -187,19 +190,28 @@ in-process cache). A persistent store would be its own adapter.
 `"type"`.
 - **Client to server:** `hello { protocol_version }`, `create_room {
   request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`,
-  `join_room { request_id, code, display_name }`.
+  `join_room { request_id, code, display_name }`, and, once in a room,
+  `select_media { request_id, fingerprint | null }` (host only),
+  `play { request_id }`, `pause { request_id }`, `seek { request_id,
+  position_ms }`.
 - **Server to client:** `welcome { protocol_version }`, `room_created {
   request_id, member_id, room }` (a full `RoomSnapshot`: code, host, revision,
   members, media, active with playback, chat), `room_joined { request_id,
-  member_id, room }`, and `error { request_id, code, message }`.
+  member_id, room }`, `accepted { request_id, revision }` (for media
+  selection and intents, including no-ops), and `error { request_id, code,
+  message }`.
 - **Broadcasts** (no `request_id`): `member_joined { revision, member }` and
   `member_left { revision, member_id, host }`, sent to every other member.
   A member receives exactly the events after the snapshot it was sent, never
-  its own join or leave.
+  its own join or leave. `playback_changed { revision, active }` goes to
+  every member, including the requester, after its `accepted`; a no-op
+  sends none.
 - **Error codes:** `unsupported_version`, `hello_required`,
   `malformed_message`, `invalid_request`, `already_in_room`,
-  `room_not_found`, `room_full`, `internal`. A join code that doesn't parse
-  is `invalid_request`.
+  `room_not_found`, `room_full`, `not_in_room`, `not_host`,
+  `no_active_media`, `internal`. A join code that doesn't parse, an unknown
+  fingerprint, a seek past the end, and play at the end are
+  `invalid_request`.
 
 Per connection, the server waits for `hello`, then is ready, then in a room.
 - The wrong version gets `unsupported_version` and the connection is closed.
@@ -307,6 +319,19 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   channel close and leaves the room normally. An unbounded queue would let
   one stalled client grow memory without limit, and `publish` must never
   block under the room lock.
+- **Playback requests get `accepted` plus the same `playback_changed`
+  broadcast everyone gets** (user decision, plan 003), so clients apply
+  every state change through one code path. The reply always precedes the
+  broadcast: the broadcast is only enqueued under the room lock, and the
+  connection sends the reply before draining its queue.
+- **Repeated intents and re-selecting the active item are accepted without
+  a broadcast** (plan 003): no state change, no revision bump, `accepted`
+  with the current revision.
+- **The server clock is read inside the `update` closure** (plan 003), so
+  `Playing` anchors follow apply order. **It is monotonic and counts from
+  process start** (`MonotonicClock`): rooms don't outlive the process,
+  clients only use `server - local` offsets, and wall-clock time can jump
+  under NTP, which would move every `Playing` position.
 - **Mechanical rules are enforced by tools, not by review.** Clippy bans
   clock reads, file and socket I/O, environment reads, and threads in
   `domain` and `app` (`crates/{domain,app}/clippy.toml`), and warns on

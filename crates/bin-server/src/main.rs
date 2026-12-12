@@ -1,6 +1,7 @@
 //! `cowatcher-server`: wires the room use cases to the WebSocket adapter and
 //! serves it.
 
+mod clock;
 mod ids;
 
 use adapter_ws_server::{Broadcaster, Handlers, router};
@@ -8,8 +9,11 @@ use anyhow::Context;
 use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
+use app::server::select_media::SelectMedia;
+use app::server::submit_intent::SubmitIntent;
 use app::testing::InMemoryRooms;
 use clap::Parser;
+use clock::MonotonicClock;
 use ids::ServerIds;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,7 +42,9 @@ async fn main() -> anyhow::Result<()> {
     let handlers = Handlers {
         create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
-        leave_room: LeaveRoom::new(rooms, events),
+        leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
+        select_media: SelectMedia::new(rooms.clone(), events.clone()),
+        submit_intent: SubmitIntent::new(rooms, MonotonicClock::new(), events),
     };
 
     let listener = tokio::net::TcpListener::bind(args.bind)
