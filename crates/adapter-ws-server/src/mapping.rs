@@ -1,11 +1,14 @@
 //! Conversions between `protocol` DTOs and domain types.
 
+use app::server::ports::RoomEvent;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
+use domain::member::Member;
 use domain::playback::Phase;
 use domain::room::Room;
 use domain::time::Millis;
 use protocol::{
     ActiveMediaDto, ChatMessageDto, MediaItemDto, MemberDto, PlaybackDto, RoomSnapshot,
+    ServerMessage,
 };
 
 pub fn media_from_dto(dto: &MediaItemDto) -> Result<MediaItem, MediaError> {
@@ -24,19 +27,38 @@ fn media_to_dto(item: &MediaItem) -> MediaItemDto {
     }
 }
 
+fn member_to_dto(member: &Member) -> MemberDto {
+    MemberDto {
+        id: member.id.0,
+        display_name: member.name.to_string(),
+    }
+}
+
+/// The wire message that tells a member about `event`.
+pub fn event_message(event: &RoomEvent) -> ServerMessage {
+    match event {
+        RoomEvent::MemberJoined { member, revision } => ServerMessage::MemberJoined {
+            revision: revision.0,
+            member: member_to_dto(member),
+        },
+        RoomEvent::MemberLeft {
+            member,
+            host,
+            revision,
+        } => ServerMessage::MemberLeft {
+            revision: revision.0,
+            member_id: member.0,
+            host: host.0,
+        },
+    }
+}
+
 pub fn snapshot(room: &Room) -> RoomSnapshot {
     RoomSnapshot {
         code: room.code().to_string(),
         host: room.host().0,
         revision: room.revision().0,
-        members: room
-            .members()
-            .iter()
-            .map(|m| MemberDto {
-                id: m.id.0,
-                display_name: m.name.to_string(),
-            })
-            .collect(),
+        members: room.members().iter().map(member_to_dto).collect(),
         media: room.media().iter().map(media_to_dto).collect(),
         active: room.active().map(|a| ActiveMediaDto {
             fingerprint: a.fingerprint().to_string(),

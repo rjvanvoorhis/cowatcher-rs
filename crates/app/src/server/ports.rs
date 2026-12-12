@@ -1,7 +1,8 @@
 //! Port traits the server-side use cases depend on.
 
 use domain::ids::{MemberId, RoomCode};
-use domain::room::Room;
+use domain::member::Member;
+use domain::room::{Revision, Room};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -97,5 +98,61 @@ impl<P: RoomRepository + Send + Sync> RoomRepository for Arc<P> {
         F: FnOnce(&mut Room) -> (T, AfterUpdate) + Send,
     {
         (**self).update(code, f)
+    }
+}
+
+/// A change to a room that its members are told about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomEvent {
+    /// `member` was admitted; the room is now at `revision`.
+    MemberJoined { member: Member, revision: Revision },
+    /// `member` left; `host` is the host afterwards (changed if the host left).
+    MemberLeft {
+        member: MemberId,
+        host: MemberId,
+        revision: Revision,
+    },
+}
+
+/// Delivers room events to the room's members.
+///
+/// Sync and non-blocking on purpose: use cases call it inside
+/// `RoomRepository::update`'s closure, so a room's events go out in revision
+/// order and a subscription starts exactly at the snapshot taken in the same
+/// closure.
+pub trait RoomEvents {
+    /// How the adapter reaches one member; opaque to `app`.
+    type Subscriber: Send;
+    /// Delivers `code`'s future events to `member` through `subscriber`.
+    fn subscribe(&self, code: &RoomCode, member: MemberId, subscriber: Self::Subscriber);
+    /// Stops delivering to `member`; no-op if not subscribed.
+    fn unsubscribe(&self, code: &RoomCode, member: MemberId);
+    /// Delivers `event` to every current subscriber of `code`.
+    fn publish(&self, code: &RoomCode, event: &RoomEvent);
+}
+
+impl<P: RoomEvents + Sync> RoomEvents for &P {
+    type Subscriber = P::Subscriber;
+    fn subscribe(&self, code: &RoomCode, member: MemberId, subscriber: Self::Subscriber) {
+        (**self).subscribe(code, member, subscriber);
+    }
+    fn unsubscribe(&self, code: &RoomCode, member: MemberId) {
+        (**self).unsubscribe(code, member);
+    }
+    fn publish(&self, code: &RoomCode, event: &RoomEvent) {
+        (**self).publish(code, event);
+    }
+}
+
+impl<P: RoomEvents + Send + Sync> RoomEvents for Arc<P> {
+    type Subscriber = P::Subscriber;
+    fn subscribe(&self, code: &RoomCode, member: MemberId, subscriber: Self::Subscriber) {
+        (**self).subscribe(code, member, subscriber);
+    }
+    fn unsubscribe(&self, code: &RoomCode, member: MemberId) {
+        (**self).unsubscribe(code, member);
+    }
+    fn publish(&self, code: &RoomCode, event: &RoomEvent) {
+        (**self).publish(code, event);
     }
 }

@@ -491,3 +491,39 @@ let handlers = Handlers {
 
 ## Routing log
 
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip (no
+  follow-ups). About 107k tokens, 19 tool uses, 2 min 50 s.
+- **Verification:**
+  - **Diff:** compared against `0cd1798` with `git diff HEAD` plus untracked
+    files. Only files in "Files to touch" changed, and the rename is
+    recorded. No new `#[allow]`/`#[expect]`.
+  - **App:** `CreateRoom`, `JoinRoom`, and `LeaveRoom` call the port inside
+    the `update` closure in the planned order (join: publish then
+    subscribe; leave: unsubscribe then publish; last member: unsubscribe,
+    no publish).
+  - **Adapter:** `Broadcaster` maps once per publish, `try_send`, and drops
+    full or closed subscribers. `run` resolves `select!` to an `Input` value,
+    and an event receiver is kept only when the next state is `InRoom`. The
+    `room_joined` reply is sent before any queued event, because the reply
+    goes out in the same loop pass.
+  - **Layers:** no domain types in `protocol`, no business rules in the
+    adapter (error mapping only).
+- **Checks, re-run by the verifier:** `scripts/check.sh` all pass, 130 tests
+  (up from 107). `adapter-ws-server` tests run 5 times: 16/16 each time, no
+  flakes. Acceptance checks 1–5 pass. Check 6 (manual `websocat`) was
+  skipped because `websocat` isn't installed; integration tests 1–4 cover the
+  same scenarios.
+- **Deviations found:** none that matter. Reported by the implementer and
+  accepted:
+  - `decide`'s `AwaitingHello`/`InRoom` arms are or-patterns shared with
+    `CreateRoom` (clippy `match_same_arms`).
+  - `create_room.rs` clones `code` for `Room::create`.
+  - Two tests use `assert_eq!(x, vec![])` rather than `is_empty()`. The
+    reason given (a pedantic `assert_is_empty` lint) is doubtful but
+    harmless.
+- **Notes for next time:** the plan's code sketches for the closures and
+  the `select!` loop carried over almost verbatim, and the "risks" notes
+  (shared id generator, order inside closures) needed no follow-up. The
+  "Skills to load" line and the terse `check.sh` were in use for the first
+  time. Cost to compare with: about 107k implementer tokens for roughly
+  840 lines changed.

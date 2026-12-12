@@ -1,15 +1,17 @@
 //! One WebSocket connection: a small state machine over `protocol` messages.
 
-use crate::Handlers;
 use crate::mapping::{media_from_dto, snapshot};
+use crate::{EVENT_BUFFER, Handlers};
 use app::server::create_room::{CreateRoomError, CreateRoomRequest};
-use app::server::ports::{IdGenerator, RoomRepository};
+use app::server::join_room::{JoinRoomError, JoinRoomRequest};
+use app::server::ports::{IdGenerator, RepositoryError, RoomRepository};
 use axum::extract::ws::{Message, WebSocket};
 use domain::ids::{MemberId, RoomCode};
 use domain::member::DisplayName;
-use domain::room::Departure;
+use domain::room::{Departure, RoomError};
 use protocol::{ClientMessage, ErrorCode, MediaItemDto, PROTOCOL_VERSION, ServerMessage};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnState {
@@ -53,9 +55,15 @@ enum Decision<'a> {
         display_name: &'a str,
         media: &'a [MediaItemDto],
     },
+    /// Run the join-room use case with these fields.
+    Join {
+        request_id: u64,
+        code: &'a str,
+        display_name: &'a str,
+    },
 }
 
-/// Decides what to do with a message: reply directly, or create a room.
+/// Decides what to do with a message: reply directly, create a room, or join one.
 fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
     let stay = state.clone();
     Decision::Reply(match (state, message) {
@@ -80,7 +88,11 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
             next: stay,
             close: true,
         },
-        (ConnState::AwaitingHello, ClientMessage::CreateRoom { request_id, .. }) => Step::reply(
+        (
+            ConnState::AwaitingHello,
+            ClientMessage::CreateRoom { request_id, .. }
+            | ClientMessage::JoinRoom { request_id, .. },
+        ) => Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::HelloRequired,
@@ -92,7 +104,11 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
             error(None, ErrorCode::InvalidRequest, "hello already received"),
             stay,
         ),
-        (ConnState::InRoom { .. }, ClientMessage::CreateRoom { request_id, .. }) => Step::reply(
+        (
+            ConnState::InRoom { .. },
+            ClientMessage::CreateRoom { request_id, .. }
+            | ClientMessage::JoinRoom { request_id, .. },
+        ) => Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::AlreadyInRoom,
@@ -100,6 +116,20 @@ fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
             ),
             stay,
         ),
+        (
+            ConnState::Ready,
+            ClientMessage::JoinRoom {
+                request_id,
+                code,
+                display_name,
+            },
+        ) => {
+            return Decision::Join {
+                request_id: *request_id,
+                code: code.as_str(),
+                display_name: display_name.as_str(),
+            };
+        }
         (
             ConnState::Ready,
             ClientMessage::CreateRoom {
@@ -132,6 +162,7 @@ async fn create<R, I>(
     request_id: u64,
     display_name: &str,
     media: &[MediaItemDto],
+    tx: mpsc::Sender<ServerMessage>,
 ) -> Step
 where
     R: RoomRepository + Send + Sync,
@@ -146,7 +177,7 @@ where
             );
         }
     };
-    match handlers.create_room.execute(request).await {
+    match handlers.create_room.execute(request, tx).await {
         Ok(created) => Step::reply(
             ServerMessage::RoomCreated {
                 request_id,
@@ -176,6 +207,80 @@ where
     }
 }
 
+async fn join<R, I>(
+    handlers: &Handlers<R, I>,
+    request_id: u64,
+    code: &str,
+    display_name: &str,
+    tx: mpsc::Sender<ServerMessage>,
+) -> Step
+where
+    R: RoomRepository + Send + Sync,
+    I: IdGenerator + Send + Sync,
+{
+    let parsed = RoomCode::parse(code)
+        .map_err(|e| e.to_string())
+        .and_then(|code| {
+            DisplayName::parse(display_name)
+                .map(|name| JoinRoomRequest { code, name })
+                .map_err(|e| e.to_string())
+        });
+    let request = match parsed {
+        Ok(request) => request,
+        Err(message) => {
+            return Step::reply(
+                error(Some(request_id), ErrorCode::InvalidRequest, message),
+                ConnState::Ready,
+            );
+        }
+    };
+    match handlers.join_room.execute(request, tx).await {
+        Ok(joined) => Step::reply(
+            ServerMessage::RoomJoined {
+                request_id,
+                member_id: joined.member.0,
+                room: snapshot(&joined.room),
+            },
+            ConnState::InRoom {
+                code: joined.room.code().clone(),
+                member: joined.member,
+            },
+        ),
+        Err(JoinRoomError::Repository(RepositoryError::NotFound(code))) => Step::reply(
+            error(
+                Some(request_id),
+                ErrorCode::RoomNotFound,
+                format!("no room with code {code}"),
+            ),
+            ConnState::Ready,
+        ),
+        Err(JoinRoomError::Room(e @ RoomError::RoomFull { .. })) => Step::reply(
+            error(Some(request_id), ErrorCode::RoomFull, e.to_string()),
+            ConnState::Ready,
+        ),
+        Err(e) => {
+            tracing::error!("join_room failed: {e}");
+            Step::reply(
+                error(Some(request_id), ErrorCode::Internal, "could not join room"),
+                ConnState::Ready,
+            )
+        }
+    }
+}
+
+/// What `run` woke up for.
+enum Input {
+    Frame(Option<Result<Message, axum::Error>>),
+    Event(Option<ServerMessage>),
+}
+
+async fn next_event(events: &mut Option<mpsc::Receiver<ServerMessage>>) -> Option<ServerMessage> {
+    match events {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Sends `message` as a JSON text frame; `false` means the connection is done.
 async fn send(socket: &mut WebSocket, message: &ServerMessage) -> bool {
     match serde_json::to_string(message) {
@@ -190,7 +295,26 @@ where
     I: IdGenerator + Send + Sync + 'static,
 {
     let mut state = ConnState::AwaitingHello;
-    while let Some(Ok(frame)) = socket.recv().await {
+    let mut events: Option<mpsc::Receiver<ServerMessage>> = None;
+    loop {
+        let input = tokio::select! {
+            frame = socket.recv() => Input::Frame(frame),
+            event = next_event(&mut events) => Input::Event(event),
+        };
+        let frame = match input {
+            Input::Event(Some(message)) => {
+                if !send(&mut socket, &message).await {
+                    break;
+                }
+                continue;
+            }
+            Input::Event(None) => {
+                tracing::warn!("member fell behind; closing");
+                break;
+            }
+            Input::Frame(Some(Ok(frame))) => frame,
+            Input::Frame(_) => break,
+        };
         let step = match frame {
             Message::Close(_) => break,
             Message::Ping(_) | Message::Pong(_) => continue,
@@ -213,7 +337,26 @@ where
                         request_id,
                         display_name,
                         media,
-                    } => create(&handlers, request_id, display_name, media).await,
+                    } => {
+                        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+                        let step = create(&handlers, request_id, display_name, media, tx).await;
+                        if matches!(step.next, ConnState::InRoom { .. }) {
+                            events = Some(rx);
+                        }
+                        step
+                    }
+                    Decision::Join {
+                        request_id,
+                        code,
+                        display_name,
+                    } => {
+                        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+                        let step = join(&handlers, request_id, code, display_name, tx).await;
+                        if matches!(step.next, ConnState::InRoom { .. }) {
+                            events = Some(rx);
+                        }
+                        step
+                    }
                 },
             },
         };

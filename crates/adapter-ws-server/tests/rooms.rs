@@ -6,8 +6,9 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use adapter_ws_server::{Handlers, router};
+use adapter_ws_server::{Broadcaster, Handlers, router};
 use app::server::create_room::CreateRoom;
+use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::testing::{InMemoryRooms, SequentialIds};
 use futures_util::{SinkExt, StreamExt};
@@ -27,9 +28,12 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn start() -> (SocketAddr, Arc<InMemoryRooms>) {
     let rooms = Arc::new(InMemoryRooms::new());
+    let ids = Arc::new(SequentialIds::new());
+    let events = Arc::new(Broadcaster::new());
     let handlers = Handlers {
-        create_room: CreateRoom::new(rooms.clone(), SequentialIds::new()),
-        leave_room: LeaveRoom::new(rooms.clone()),
+        create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
+        join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
+        leave_room: LeaveRoom::new(rooms.clone(), events),
     };
     let app = router(handlers);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -263,4 +267,186 @@ async fn two_connections_two_rooms() {
     assert_eq!(a.code, "AAAAAA");
     assert_eq!(b.code, "AAAAAB");
     assert_eq!(rooms.len(), 2);
+}
+
+fn join(request_id: u64, code: &str, name: &str) -> ClientMessage {
+    ClientMessage::JoinRoom {
+        request_id,
+        code: code.into(),
+        display_name: name.into(),
+    }
+}
+
+fn member(id: u64, name: &str) -> MemberDto {
+    MemberDto {
+        id,
+        display_name: name.into(),
+    }
+}
+
+/// Connects, says hello, and creates a room; returns the client.
+async fn host(addr: SocketAddr, name: &str) -> Client {
+    let mut client = ready(addr).await;
+    send(&mut client, &create(1, name, vec![])).await;
+    assert!(matches!(
+        recv(&mut client).await,
+        ServerMessage::RoomCreated { .. }
+    ));
+    client
+}
+
+/// Connects, says hello, joins `AAAAAA`, and returns the client and its reply.
+async fn joiner(addr: SocketAddr, name: &str) -> (Client, ServerMessage) {
+    let mut client = ready(addr).await;
+    send(&mut client, &join(2, "AAAAAA", name)).await;
+    let reply = recv(&mut client).await;
+    (client, reply)
+}
+
+#[tokio::test]
+async fn join_room_and_broadcast() {
+    let (addr, _rooms) = start().await;
+    let mut ana = host(addr, "Ana").await;
+    let mut bo = ready(addr).await;
+    send(&mut bo, &join(5, "aaa-aaa", "Bo")).await;
+    assert_eq!(
+        recv(&mut bo).await,
+        ServerMessage::RoomJoined {
+            request_id: 5,
+            member_id: 2,
+            room: RoomSnapshot {
+                code: "AAAAAA".into(),
+                host: 1,
+                revision: 1,
+                members: vec![member(1, "Ana"), member(2, "Bo")],
+                media: vec![],
+                active: None,
+                chat: vec![],
+            },
+        }
+    );
+    assert_eq!(
+        recv(&mut ana).await,
+        ServerMessage::MemberJoined {
+            revision: 1,
+            member: member(2, "Bo"),
+        }
+    );
+}
+
+#[tokio::test]
+async fn joiner_does_not_get_its_own_join() {
+    let (addr, _rooms) = start().await;
+    let _ana = host(addr, "Ana").await;
+    let (mut bo, reply) = joiner(addr, "Bo").await;
+    assert!(matches!(reply, ServerMessage::RoomJoined { .. }));
+    let (_cy, reply) = joiner(addr, "Cy").await;
+    assert!(matches!(reply, ServerMessage::RoomJoined { .. }));
+    assert_eq!(
+        recv(&mut bo).await,
+        ServerMessage::MemberJoined {
+            revision: 2,
+            member: member(3, "Cy"),
+        }
+    );
+}
+
+#[tokio::test]
+async fn host_leaving_passes_host() {
+    let (addr, _rooms) = start().await;
+    let mut ana = host(addr, "Ana").await;
+    let (mut bo, _) = joiner(addr, "Bo").await;
+    assert!(matches!(
+        recv(&mut ana).await,
+        ServerMessage::MemberJoined { .. }
+    ));
+    ana.close(None).await.unwrap();
+    drop(ana);
+    assert_eq!(
+        recv(&mut bo).await,
+        ServerMessage::MemberLeft {
+            revision: 2,
+            member_id: 1,
+            host: 2,
+        }
+    );
+}
+
+#[tokio::test]
+async fn member_leaving_is_broadcast() {
+    let (addr, _rooms) = start().await;
+    let mut ana = host(addr, "Ana").await;
+    let (mut bo, _) = joiner(addr, "Bo").await;
+    let (mut cy, _) = joiner(addr, "Cy").await;
+    // Ana saw both joins; Bo saw Cy's.
+    for _ in 0..2 {
+        assert!(matches!(
+            recv(&mut ana).await,
+            ServerMessage::MemberJoined { .. }
+        ));
+    }
+    assert!(matches!(
+        recv(&mut bo).await,
+        ServerMessage::MemberJoined { .. }
+    ));
+    bo.close(None).await.unwrap();
+    drop(bo);
+    let left = ServerMessage::MemberLeft {
+        revision: 3,
+        member_id: 2,
+        host: 1,
+    };
+    assert_eq!(recv(&mut ana).await, left);
+    assert_eq!(recv(&mut cy).await, left);
+}
+
+#[tokio::test]
+async fn join_errors() {
+    let (addr, _rooms) = start().await;
+    let _ana = host(addr, "Ana").await;
+    let mut client = ready(addr).await;
+    send(&mut client, &join(1, "ZZZZZZ", "Bo")).await;
+    expect_error(recv(&mut client).await, Some(1), &ErrorCode::RoomNotFound);
+    send(&mut client, &join(2, "!!", "Bo")).await;
+    expect_error(recv(&mut client).await, Some(2), &ErrorCode::InvalidRequest);
+    send(&mut client, &join(3, "AAAAAA", "   ")).await;
+    expect_error(recv(&mut client).await, Some(3), &ErrorCode::InvalidRequest);
+    send(&mut client, &join(4, "AAAAAA", "Bo")).await;
+    assert!(matches!(
+        recv(&mut client).await,
+        ServerMessage::RoomJoined { request_id: 4, .. }
+    ));
+}
+
+#[tokio::test]
+async fn join_before_hello() {
+    let (addr, _rooms) = start().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &join(9, "AAAAAA", "Bo")).await;
+    expect_error(recv(&mut client).await, Some(9), &ErrorCode::HelloRequired);
+}
+
+#[tokio::test]
+async fn join_while_in_room() {
+    let (addr, _rooms) = start().await;
+    let mut ana = host(addr, "Ana").await;
+    send(&mut ana, &join(8, "AAAAAA", "Ana")).await;
+    expect_error(recv(&mut ana).await, Some(8), &ErrorCode::AlreadyInRoom);
+}
+
+#[tokio::test]
+async fn room_full() {
+    let (addr, _rooms) = start().await;
+    let _ana = host(addr, "Ana").await;
+    let mut clients = Vec::new();
+    for i in 1..16 {
+        let (client, reply) = joiner(addr, &format!("M{i}")).await;
+        assert!(
+            matches!(reply, ServerMessage::RoomJoined { .. }),
+            "{reply:?}"
+        );
+        clients.push(client);
+    }
+    let (_client, reply) = joiner(addr, "Late").await;
+    expect_error(reply, Some(2), &ErrorCode::RoomFull);
 }

@@ -3,7 +3,9 @@
 //! Used by tests, and by `bin-server` for its ephemeral, in-process room
 //! store: rooms are not meant to outlive the process.
 
-use crate::server::ports::{AfterUpdate, IdGenerator, RepositoryError, RoomRepository};
+use crate::server::ports::{
+    AfterUpdate, IdGenerator, RepositoryError, RoomEvent, RoomEvents, RoomRepository,
+};
 use domain::ids::{MemberId, RoomCode};
 use domain::room::Room;
 use std::collections::{HashMap, VecDeque};
@@ -186,6 +188,128 @@ impl IdGenerator for SequentialIds {
 
     fn member_id(&self) -> MemberId {
         MemberId(self.members.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// One `publish` call: who was subscribed at that moment, and what was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub code: RoomCode,
+    pub to: Vec<MemberId>,
+    pub event: RoomEvent,
+}
+
+#[derive(Debug, Default)]
+struct Recorded {
+    subscribers: HashMap<RoomCode, Vec<MemberId>>,
+    deliveries: Vec<Delivery>,
+}
+
+/// Records subscriptions and deliveries. `Subscriber = ()`.
+///
+/// # Examples
+///
+/// ```
+/// use app::server::ports::{RoomEvent, RoomEvents};
+/// use app::testing::{Delivery, RecordingEvents};
+/// use domain::ids::{MemberId, RoomCode};
+/// use domain::room::Revision;
+///
+/// let events = RecordingEvents::new();
+/// let code = RoomCode::parse("K7Q2XM")?;
+/// events.subscribe(&code, MemberId(1), ());
+/// let event = RoomEvent::MemberLeft { member: MemberId(2), host: MemberId(1), revision: Revision(3) };
+/// events.publish(&code, &event);
+/// assert_eq!(events.subscribers(&code), vec![MemberId(1)]);
+/// assert_eq!(
+///     events.deliveries(),
+///     vec![Delivery { code: code.clone(), to: vec![MemberId(1)], event }],
+/// );
+/// events.unsubscribe(&code, MemberId(1));
+/// assert!(events.subscribers(&code).is_empty());
+/// # Ok::<(), domain::ids::RoomCodeError>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct RecordingEvents {
+    state: Mutex<Recorded>,
+}
+
+impl RecordingEvents {
+    /// A recorder with no subscribers and no deliveries.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(app::testing::RecordingEvents::new().deliveries().is_empty());
+    /// ```
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Members subscribed to `code`, in subscription order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use app::testing::RecordingEvents;
+    /// use domain::ids::RoomCode;
+    ///
+    /// let code = RoomCode::parse("K7Q2XM")?;
+    /// assert!(RecordingEvents::new().subscribers(&code).is_empty());
+    /// # Ok::<(), domain::ids::RoomCodeError>(())
+    /// ```
+    #[must_use]
+    pub fn subscribers(&self, code: &RoomCode) -> Vec<MemberId> {
+        lock(&self.state)
+            .subscribers
+            .get(code)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every `publish` so far, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert!(app::testing::RecordingEvents::new().deliveries().is_empty());
+    /// ```
+    #[must_use]
+    pub fn deliveries(&self) -> Vec<Delivery> {
+        lock(&self.state).deliveries.clone()
+    }
+}
+
+impl RoomEvents for RecordingEvents {
+    type Subscriber = ();
+
+    fn subscribe(&self, code: &RoomCode, member: MemberId, (): ()) {
+        let mut state = lock(&self.state);
+        let members = state.subscribers.entry(code.clone()).or_default();
+        if !members.contains(&member) {
+            members.push(member);
+        }
+    }
+
+    fn unsubscribe(&self, code: &RoomCode, member: MemberId) {
+        let mut state = lock(&self.state);
+        if let Some(members) = state.subscribers.get_mut(code) {
+            members.retain(|m| *m != member);
+            if members.is_empty() {
+                state.subscribers.remove(code);
+            }
+        }
+    }
+
+    fn publish(&self, code: &RoomCode, event: &RoomEvent) {
+        let mut state = lock(&self.state);
+        let to = state.subscribers.get(code).cloned().unwrap_or_default();
+        state.deliveries.push(Delivery {
+            code: code.clone(),
+            to,
+            event: event.clone(),
+        });
     }
 }
 

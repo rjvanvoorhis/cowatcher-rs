@@ -1,7 +1,7 @@
 # Architecture
 
 Status key: **[done]** implemented, **[next]** planned for the first pass,
-**[later]** planned after that. The server can host a room (plan 001); the
+**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -9,7 +9,7 @@ code wins when the two disagree, and the disagreement is recorded here.
 
 | Side | Area | Use cases |
 |---|---|---|
-| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [next] |
+| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [done] |
 | Server | Media | `AddMedia`, `SelectMedia` [next] (host only; the `Room` methods are done) |
 | Server | Playback | `SubmitIntent` [next] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [next] |
@@ -142,8 +142,12 @@ Server (`app::server::ports`):
   where `f: FnOnce(&mut Room) -> (T, AfterUpdate)` runs atomically and
   `AfterUpdate::Delete` removes the room in the same step. There is no
   get-then-save.
-- `RoomEvents` [next]: deliver a state change or chat to a room's members;
-  implemented by the WebSocket adapter, which also drives the use cases.
+- `RoomEvents` [done]: sync `subscribe(code, member, subscriber)`,
+  `unsubscribe`, and `publish(code, &RoomEvent)`, called inside `update`'s
+  closure (see Decisions). `Subscriber` is an associated type opaque to
+  `app`; the WebSocket adapter's `Broadcaster` uses a bounded
+  `mpsc::Sender<ServerMessage>`. `RoomEvent` is `MemberJoined { member,
+  revision } | MemberLeft { member, host, revision }`.
 - A `ServerClock` [next] returning `ServerInstant`, once a use case reads the
   time (chat, playback intents, time sync).
 
@@ -163,9 +167,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | Crate | Side | Status |
 |---|---|---|
 | `domain` | both | [done] (rooms, members, media, chat, playback) |
-| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `LeaveRoom`; client: [next] |
-| `protocol` | both | [done] v1: hello, create room |
-| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, will implement `RoomEvents`) | server | [done] for creating and leaving |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`; client: [next] |
+| `protocol` | both | [done] v1: hello, create and join room, membership events |
+| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for creating, joining, and leaving |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`) | client | [next] |
 | `adapter-player-mpv` (drives mpv over its JSON IPC socket; implements `MediaPlayer`) | client | [next], pending open question 1 |
 | `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
@@ -182,13 +186,20 @@ in-process cache). A persistent store would be its own adapter.
 `protocol::PROTOCOL_VERSION` is 1. Messages are JSON text frames tagged by
 `"type"`.
 - **Client to server:** `hello { protocol_version }`, `create_room {
-  request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`.
+  request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`,
+  `join_room { request_id, code, display_name }`.
 - **Server to client:** `welcome { protocol_version }`, `room_created {
   request_id, member_id, room }` (a full `RoomSnapshot`: code, host, revision,
-  members, media, active with playback, chat), and `error { request_id, code,
-  message }`.
+  members, media, active with playback, chat), `room_joined { request_id,
+  member_id, room }`, and `error { request_id, code, message }`.
+- **Broadcasts** (no `request_id`): `member_joined { revision, member }` and
+  `member_left { revision, member_id, host }`, sent to every other member.
+  A member receives exactly the events after the snapshot it was sent, never
+  its own join or leave.
 - **Error codes:** `unsupported_version`, `hello_required`,
-  `malformed_message`, `invalid_request`, `already_in_room`, `internal`.
+  `malformed_message`, `invalid_request`, `already_in_room`,
+  `room_not_found`, `room_full`, `internal`. A join code that doesn't parse
+  is `invalid_request`.
 
 Per connection, the server waits for `hello`, then is ready, then in a room.
 - The wrong version gets `unsupported_version` and the connection is closed.
@@ -197,7 +208,7 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   stays open.
 - A request that fails a domain rule gets `invalid_request`, with the domain
   error's message.
-- Every inbound message gets exactly one reply.
+- Every inbound message gets exactly one reply; broadcasts are extra.
 - When the connection closes, its member leaves the room.
 
 ## Decisions
@@ -279,6 +290,23 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **The cargo used here (1.100) warns about unused dependencies and unused
   workspace dependencies.** Workspace entries are added only when a crate uses
   them.
+- **Broadcasts are small events carrying the room revision, not snapshots**
+  (user decision, plan 002): a snapshot holds up to 500 chat messages, too
+  heavy to resend on every change. Failed joins get dedicated codes
+  (`room_not_found`, `room_full`) so a client can react without parsing text.
+- **Room events are published inside `RoomRepository::update`'s closure**
+  (plan 002), so they go out under the lock that orders the room's changes:
+  in revision order, with each subscription starting exactly at the snapshot
+  taken in the same closure (publish then subscribe on join; unsubscribe
+  then publish on leave). Hence `RoomEvents` is a **sync** port, an
+  exception to the async-port rule: the closure is a sync `FnOnce` under a
+  `std::sync::Mutex`, and delivery is a non-blocking enqueue. Lock order is
+  room store, then broadcaster; the broadcaster never calls the store.
+- **Each member's event queue is bounded (64).** A member that falls that
+  far behind is dropped from the subscribers; its connection sees the
+  channel close and leaves the room normally. An unbounded queue would let
+  one stalled client grow memory without limit, and `publish` must never
+  block under the room lock.
 - **Mechanical rules are enforced by tools, not by review.** Clippy bans
   clock reads, file and socket I/O, environment reads, and threads in
   `domain` and `app` (`crates/{domain,app}/clippy.toml`), and warns on

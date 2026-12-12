@@ -2,9 +2,13 @@
 //! route, `GET /ws`, speaking the `protocol` crate's JSON messages.
 
 mod connection;
+mod events;
 mod mapping;
 
+pub use events::{Broadcaster, EVENT_BUFFER};
+
 use app::server::create_room::CreateRoom;
+use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::server::ports::{IdGenerator, RoomRepository};
 use axum::Router;
@@ -16,8 +20,9 @@ use std::sync::Arc;
 
 /// The use cases the connections drive.
 pub struct Handlers<R, I> {
-    pub create_room: CreateRoom<R, I>,
-    pub leave_room: LeaveRoom<R>,
+    pub create_room: CreateRoom<R, I, Arc<Broadcaster>>,
+    pub join_room: JoinRoom<R, I, Arc<Broadcaster>>,
+    pub leave_room: LeaveRoom<R, Arc<Broadcaster>>,
 }
 
 /// Builds the router with the `/ws` WebSocket route.

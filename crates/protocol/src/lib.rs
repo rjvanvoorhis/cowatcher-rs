@@ -22,6 +22,11 @@ pub enum ClientMessage {
         display_name: String,
         media: Vec<MediaItemDto>,
     },
+    JoinRoom {
+        request_id: u64,
+        code: String,
+        display_name: String,
+    },
 }
 
 /// Messages the server sends.
@@ -35,6 +40,20 @@ pub enum ServerMessage {
         request_id: u64,
         member_id: u64,
         room: RoomSnapshot,
+    },
+    RoomJoined {
+        request_id: u64,
+        member_id: u64,
+        room: RoomSnapshot,
+    },
+    MemberJoined {
+        revision: u64,
+        member: MemberDto,
+    },
+    MemberLeft {
+        revision: u64,
+        member_id: u64,
+        host: u64,
     },
     Error {
         request_id: Option<u64>,
@@ -52,6 +71,8 @@ pub enum ErrorCode {
     MalformedMessage,
     InvalidRequest,
     AlreadyInRoom,
+    RoomNotFound,
+    RoomFull,
     Internal,
 }
 
@@ -154,9 +175,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn room_created() {
-        let room = RoomSnapshot {
+    fn snapshot() -> RoomSnapshot {
+        RoomSnapshot {
             code: "K7Q2XM".into(),
             host: 1,
             revision: 0,
@@ -179,14 +199,88 @@ mod tests {
                 text: "hi".into(),
                 sent_at_server_ms: 49000,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn room_created() {
         assert_wire(
             &ServerMessage::RoomCreated {
                 request_id: 7,
                 member_id: 1,
-                room,
+                room: snapshot(),
             },
             r#"{"type":"room_created","request_id":7,"member_id":1,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]}}"#,
+        );
+    }
+
+    #[test]
+    fn join_room() {
+        assert_wire(
+            &ClientMessage::JoinRoom {
+                request_id: 3,
+                code: "K7Q2XM".into(),
+                display_name: "Bo".into(),
+            },
+            r#"{"type":"join_room","request_id":3,"code":"K7Q2XM","display_name":"Bo"}"#,
+        );
+    }
+
+    #[test]
+    fn room_joined() {
+        assert_wire(
+            &ServerMessage::RoomJoined {
+                request_id: 3,
+                member_id: 2,
+                room: snapshot(),
+            },
+            r#"{"type":"room_joined","request_id":3,"member_id":2,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]}}"#,
+        );
+    }
+
+    #[test]
+    fn member_joined() {
+        assert_wire(
+            &ServerMessage::MemberJoined {
+                revision: 1,
+                member: MemberDto {
+                    id: 2,
+                    display_name: "Bo".into(),
+                },
+            },
+            r#"{"type":"member_joined","revision":1,"member":{"id":2,"display_name":"Bo"}}"#,
+        );
+    }
+
+    #[test]
+    fn member_left() {
+        assert_wire(
+            &ServerMessage::MemberLeft {
+                revision: 2,
+                member_id: 1,
+                host: 2,
+            },
+            r#"{"type":"member_left","revision":2,"member_id":1,"host":2}"#,
+        );
+    }
+
+    #[test]
+    fn new_error_codes() {
+        assert_wire(
+            &ServerMessage::Error {
+                request_id: Some(3),
+                code: ErrorCode::RoomNotFound,
+                message: "no such room".into(),
+            },
+            r#"{"type":"error","request_id":3,"code":"room_not_found","message":"no such room"}"#,
+        );
+        assert_wire(
+            &ServerMessage::Error {
+                request_id: Some(3),
+                code: ErrorCode::RoomFull,
+                message: "room is full".into(),
+            },
+            r#"{"type":"error","request_id":3,"code":"room_full","message":"room is full"}"#,
         );
     }
 

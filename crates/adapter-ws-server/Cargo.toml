@@ -12,6 +12,7 @@ protocol.workspace = true
 axum = { workspace = true, features = ["ws"] }
 serde_json.workspace = true
 tracing.workspace = true
+tokio = { workspace = true, features = ["sync", "macros"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }

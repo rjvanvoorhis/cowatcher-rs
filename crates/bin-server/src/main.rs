@@ -3,9 +3,10 @@
 
 mod ids;
 
-use adapter_ws_server::{Handlers, router};
+use adapter_ws_server::{Broadcaster, Handlers, router};
 use anyhow::Context;
 use app::server::create_room::CreateRoom;
+use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::testing::InMemoryRooms;
 use clap::Parser;
@@ -32,9 +33,12 @@ async fn main() -> anyhow::Result<()> {
 
     // Rooms are ephemeral: the in-memory store is the production store.
     let rooms = Arc::new(InMemoryRooms::new());
+    let ids = Arc::new(ServerIds::new());
+    let events = Arc::new(Broadcaster::new());
     let handlers = Handlers {
-        create_room: CreateRoom::new(rooms.clone(), ServerIds::new()),
-        leave_room: LeaveRoom::new(rooms),
+        create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
+        join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
+        leave_room: LeaveRoom::new(rooms, events),
     };
 
     let listener = tokio::net::TcpListener::bind(args.bind)
