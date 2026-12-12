@@ -1,0 +1,28 @@
+# Cargo build output.
+/target
+
+# Claude Code's per-user permission overrides. The *shared* project config
+# (.claude/settings.json plus skills/, commands/, and agents/) is tracked
+# deliberately: CLAUDE.md documents those slash commands as part of the
+# workflow.
+.claude/settings.local.json
+
+# Local run defaults (COWATCHER_* variables). Per-machine; never committed.
+/.env
+
+# Media files used for local testing. Media never belongs in the repo.
+/media/
+*.mkv
+*.mp4
+*.webm
+
+# Python bytecode cache, created by running scripts/check-deps.py.
+__pycache__/
+*.py[cod]
+
+# Editor and OS cruft
+*.rs.bk
+.DS_Store
+Thumbs.db
+desktop.ini
+inbox/

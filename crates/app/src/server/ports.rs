@@ -1,0 +1,101 @@
+//! Port traits the server-side use cases depend on.
+
+use domain::ids::{MemberId, RoomCode};
+use domain::room::Room;
+use std::future::Future;
+use std::sync::Arc;
+
+/// Mints room codes and member ids. Randomness lives behind this port.
+pub trait IdGenerator {
+    /// A fresh room code; may collide with an existing room's.
+    fn room_code(&self) -> RoomCode;
+    /// A fresh member id.
+    fn member_id(&self) -> MemberId;
+}
+
+impl<P: IdGenerator + Sync> IdGenerator for &P {
+    fn room_code(&self) -> RoomCode {
+        (**self).room_code()
+    }
+    fn member_id(&self) -> MemberId {
+        (**self).member_id()
+    }
+}
+
+impl<P: IdGenerator + Send + Sync> IdGenerator for Arc<P> {
+    fn room_code(&self) -> RoomCode {
+        (**self).room_code()
+    }
+    fn member_id(&self) -> MemberId {
+        (**self).member_id()
+    }
+}
+
+/// What to do with a room after an [`RoomRepository::update`] closure ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterUpdate {
+    Keep,
+    Delete,
+}
+
+/// Why a repository operation failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    #[error("room code {0} is already taken")]
+    CodeTaken(RoomCode),
+    #[error("no room with code {0}")]
+    NotFound(RoomCode),
+}
+
+/// Storage for rooms.
+pub trait RoomRepository {
+    /// Stores a new room under its code. `CodeTaken` if one exists.
+    fn insert(&self, room: Room) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Runs `f` on the stored room atomically (no other update interleaves),
+    /// then keeps or deletes the room as `f` says. `NotFound` if absent.
+    fn update<T, F>(
+        &self,
+        code: &RoomCode,
+        f: F,
+    ) -> impl Future<Output = Result<T, RepositoryError>> + Send
+    where
+        T: Send,
+        F: FnOnce(&mut Room) -> (T, AfterUpdate) + Send;
+}
+
+impl<P: RoomRepository + Sync> RoomRepository for &P {
+    fn insert(&self, room: Room) -> impl Future<Output = Result<(), RepositoryError>> + Send {
+        (**self).insert(room)
+    }
+
+    fn update<T, F>(
+        &self,
+        code: &RoomCode,
+        f: F,
+    ) -> impl Future<Output = Result<T, RepositoryError>> + Send
+    where
+        T: Send,
+        F: FnOnce(&mut Room) -> (T, AfterUpdate) + Send,
+    {
+        (**self).update(code, f)
+    }
+}
+
+impl<P: RoomRepository + Send + Sync> RoomRepository for Arc<P> {
+    fn insert(&self, room: Room) -> impl Future<Output = Result<(), RepositoryError>> + Send {
+        (**self).insert(room)
+    }
+
+    fn update<T, F>(
+        &self,
+        code: &RoomCode,
+        f: F,
+    ) -> impl Future<Output = Result<T, RepositoryError>> + Send
+    where
+        T: Send,
+        F: FnOnce(&mut Room) -> (T, AfterUpdate) + Send,
+    {
+        (**self).update(code, f)
+    }
+}

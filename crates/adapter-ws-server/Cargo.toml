@@ -1,0 +1,22 @@
+[package]
+name = "adapter-ws-server"
+description = "Server-side WebSocket adapter (axum): drives the room use cases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+protocol.workspace = true
+axum = { workspace = true, features = ["ws"] }
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-tungstenite.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,237 @@
+//! One WebSocket connection: a small state machine over `protocol` messages.
+
+use crate::Handlers;
+use crate::mapping::{media_from_dto, snapshot};
+use app::server::create_room::{CreateRoomError, CreateRoomRequest};
+use app::server::ports::{IdGenerator, RoomRepository};
+use axum::extract::ws::{Message, WebSocket};
+use domain::ids::{MemberId, RoomCode};
+use domain::member::DisplayName;
+use domain::room::Departure;
+use protocol::{ClientMessage, ErrorCode, MediaItemDto, PROTOCOL_VERSION, ServerMessage};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnState {
+    AwaitingHello,
+    Ready,
+    InRoom { code: RoomCode, member: MemberId },
+}
+
+/// What to do after handling one inbound message.
+struct Step {
+    reply: ServerMessage,
+    next: ConnState,
+    close: bool,
+}
+
+impl Step {
+    fn reply(reply: ServerMessage, next: ConnState) -> Self {
+        Step {
+            reply,
+            next,
+            close: false,
+        }
+    }
+}
+
+fn error(request_id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> ServerMessage {
+    ServerMessage::Error {
+        request_id,
+        code,
+        message: message.into(),
+    }
+}
+
+/// The outcome of looking at a message in the current state.
+enum Decision<'a> {
+    /// Answer without running a use case.
+    Reply(Step),
+    /// Run the create-room use case with these fields.
+    Create {
+        request_id: u64,
+        display_name: &'a str,
+        media: &'a [MediaItemDto],
+    },
+}
+
+/// Decides what to do with a message: reply directly, or create a room.
+fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
+    let stay = state.clone();
+    Decision::Reply(match (state, message) {
+        (ConnState::AwaitingHello, ClientMessage::Hello { protocol_version })
+            if *protocol_version == PROTOCOL_VERSION =>
+        {
+            Step::reply(
+                ServerMessage::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                },
+                ConnState::Ready,
+            )
+        }
+        (ConnState::AwaitingHello, ClientMessage::Hello { protocol_version }) => Step {
+            reply: error(
+                None,
+                ErrorCode::UnsupportedVersion,
+                format!(
+                    "server speaks protocol {PROTOCOL_VERSION}, client sent {protocol_version}"
+                ),
+            ),
+            next: stay,
+            close: true,
+        },
+        (ConnState::AwaitingHello, ClientMessage::CreateRoom { request_id, .. }) => Step::reply(
+            error(
+                Some(*request_id),
+                ErrorCode::HelloRequired,
+                "send hello first",
+            ),
+            stay,
+        ),
+        (_, ClientMessage::Hello { .. }) => Step::reply(
+            error(None, ErrorCode::InvalidRequest, "hello already received"),
+            stay,
+        ),
+        (ConnState::InRoom { .. }, ClientMessage::CreateRoom { request_id, .. }) => Step::reply(
+            error(
+                Some(*request_id),
+                ErrorCode::AlreadyInRoom,
+                "leave the current room first",
+            ),
+            stay,
+        ),
+        (
+            ConnState::Ready,
+            ClientMessage::CreateRoom {
+                request_id,
+                display_name,
+                media,
+            },
+        ) => {
+            return Decision::Create {
+                request_id: *request_id,
+                display_name: display_name.as_str(),
+                media: media.as_slice(),
+            };
+        }
+    })
+}
+
+fn parse_create(display_name: &str, media: &[MediaItemDto]) -> Result<CreateRoomRequest, String> {
+    let host_name = DisplayName::parse(display_name).map_err(|e| e.to_string())?;
+    let media = media
+        .iter()
+        .map(media_from_dto)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(CreateRoomRequest { host_name, media })
+}
+
+async fn create<R, I>(
+    handlers: &Handlers<R, I>,
+    request_id: u64,
+    display_name: &str,
+    media: &[MediaItemDto],
+) -> Step
+where
+    R: RoomRepository + Send + Sync,
+    I: IdGenerator + Send + Sync,
+{
+    let request = match parse_create(display_name, media) {
+        Ok(request) => request,
+        Err(message) => {
+            return Step::reply(
+                error(Some(request_id), ErrorCode::InvalidRequest, message),
+                ConnState::Ready,
+            );
+        }
+    };
+    match handlers.create_room.execute(request).await {
+        Ok(created) => Step::reply(
+            ServerMessage::RoomCreated {
+                request_id,
+                member_id: created.host.0,
+                room: snapshot(&created.room),
+            },
+            ConnState::InRoom {
+                code: created.room.code().clone(),
+                member: created.host,
+            },
+        ),
+        Err(CreateRoomError::Room(e)) => Step::reply(
+            error(Some(request_id), ErrorCode::InvalidRequest, e.to_string()),
+            ConnState::Ready,
+        ),
+        Err(e @ (CreateRoomError::NoFreeCode { .. } | CreateRoomError::Repository(_))) => {
+            tracing::error!("create_room failed: {e}");
+            Step::reply(
+                error(
+                    Some(request_id),
+                    ErrorCode::Internal,
+                    "could not create room",
+                ),
+                ConnState::Ready,
+            )
+        }
+    }
+}
+
+/// Sends `message` as a JSON text frame; `false` means the connection is done.
+async fn send(socket: &mut WebSocket, message: &ServerMessage) -> bool {
+    match serde_json::to_string(message) {
+        Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+pub async fn run<R, I>(mut socket: WebSocket, handlers: Arc<Handlers<R, I>>)
+where
+    R: RoomRepository + Send + Sync + 'static,
+    I: IdGenerator + Send + Sync + 'static,
+{
+    let mut state = ConnState::AwaitingHello;
+    while let Some(Ok(frame)) = socket.recv().await {
+        let step = match frame {
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Binary(_) => Step::reply(
+                error(
+                    None,
+                    ErrorCode::MalformedMessage,
+                    "binary frames are not supported",
+                ),
+                state.clone(),
+            ),
+            Message::Text(text) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                Err(e) => Step::reply(
+                    error(None, ErrorCode::MalformedMessage, e.to_string()),
+                    state.clone(),
+                ),
+                Ok(message) => match decide(&state, &message) {
+                    Decision::Reply(step) => step,
+                    Decision::Create {
+                        request_id,
+                        display_name,
+                        media,
+                    } => create(&handlers, request_id, display_name, media).await,
+                },
+            },
+        };
+        state = step.next;
+        if !send(&mut socket, &step.reply).await {
+            break;
+        }
+        if step.close {
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
+    }
+
+    if let ConnState::InRoom { code, member } = state {
+        match handlers.leave_room.execute(&code, member).await {
+            Ok(Departure::LastMember) => tracing::info!("room {code} closed"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("leaving room {code} failed: {e}"),
+        }
+    }
+}

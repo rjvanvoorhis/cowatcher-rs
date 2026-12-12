@@ -1,0 +1,302 @@
+# Architecture
+
+Status key: **[done]** implemented, **[next]** planned for the first pass,
+**[later]** planned after that. The server can host a room (plan 001); the
+rest below is still the planned model. Revise it as behaviors get built: the
+code wins when the two disagree, and the disagreement is recorded here.
+
+## Behaviors
+
+| Side | Area | Use cases |
+|---|---|---|
+| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [next] |
+| Server | Media | `AddMedia`, `SelectMedia` [next] (host only; the `Room` methods are done) |
+| Server | Playback | `SubmitIntent` [next] (play / pause / seek from a member, ordered into the room's state and broadcast) |
+| Server | Chat | `SendChat` [next] |
+| Server | Timing | `ServerTime` [next] (answer a time-sync ping with the server clock) |
+| Client | Session | `CreateRoom` [next], `JoinRoom` [next], `LeaveRoom` [next] (through the `SessionGateway` port) |
+| Client | Media | `VerifyMedia` [next] (fingerprint the local file and compare it with the room's) |
+| Client | Playback | `RequestPlay`/`RequestPause`/`RequestSeek` [next] (user intent -> server), `ApplyRoomState` [next] (server state -> local player), `HandlePlayerEvent` [next] (local player event -> intent, unless it is an echo), `CorrectDrift` [next] (periodic check against the room state) |
+| Client | Timing | `EstimateClockOffset` [next] |
+| Client | Chat | `SendChat` [next]; incoming chat is applied to client state for the UI |
+
+Use cases don't know who invoked them. The server's WebSocket adapter drives
+server use cases; the client's event loop (UI input, inbound server events,
+player events, a timer) drives client use cases.
+
+## Domain model
+
+Shared by server and client (`domain` has no notion of which side it runs on).
+
+**Ids** [done]: `domain::ids`. `RoomCode`: 6 characters from
+`ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `I`, `O`, `0`, `1`); `parse` drops dashes
+and whitespace and uppercases; `from_alphabet_indices` builds one infallibly
+from positions (what id generators use). `MemberId(u64)`. Both minted outside
+`domain` by the `IdGenerator` port.
+
+**Member** [done]: `domain::member`. `DisplayName` (trimmed, non-empty, no
+control characters, at most 32 chars); `Member { id, name }` is plain data.
+
+**Millis / time** [done: `Millis`, `ServerInstant`; next: `LocalInstant`]:
+`domain::time`. Media positions and lengths are `Millis(u64)` from the start of
+the media. Clock readings are separate types per clock, so they can't be mixed
+by accident: `ServerInstant(u64)` (server clock, ms) and, still to come,
+`LocalInstant(u64)` (a client's monotonic clock, ms). Converting one to the
+other requires a `ClockOffset`. `ServerInstant::saturating_since` gives elapsed
+`Millis`, zero when the "earlier" instant is actually later.
+
+**Media** [done]: `domain::media`. `MediaFingerprint`: opaque, computed at the
+edge by a `MediaFingerprinter` port (the same arm's-length treatment as a
+content hash: `domain` stores and compares, never hashes); visible ASCII, at
+most 128 chars. `MediaTitle`: at most 200 chars. `MediaItem { fingerprint,
+title, duration }` with a non-zero duration. Within a room an item is
+identified by its fingerprint.
+
+**PlaybackState** [done]: `domain::playback`. The room's authoritative state:
+private `{ duration: Millis, phase: Phase }`, where `Phase` is
+`Paused { at: Millis } | Playing { from: Millis, since: ServerInstant }` (plain
+data, read through `phase()`). Invariants: the duration is non-zero and no
+stored position is past it (`ZeroDuration`, `PastEnd`). `position_at(now)` is
+pure, clamped to the duration, and is `from` when `now` is before `since`.
+Transitions, each taking the server's `now`: `play` (`AtEnd` if the position is
+the end; already playing keeps its anchor), `pause` (stops at the position
+reached; already paused is a no-op), `seek(to)` (`PastEnd` past the duration;
+keeps paused/playing). A failed transition leaves the state unchanged.
+Playback rate is fixed at 1.0 for now (see Open questions).
+
+**Room** [done]: `domain::room`. Code, `host: MemberId`, members in join
+order (never empty, at most `MAX_MEMBERS` = 16), available media in the order
+added (unique fingerprints, at most `MAX_MEDIA_ITEMS` = 100), `active:
+Option<ActiveMedia>` (`{ fingerprint, playback: PlaybackState }`, always one of
+the room's items), a `ChatHistory`, and a `Revision`.
+- `create(code, host, media)`: the host is the only member; nothing active.
+- `admit`, `remove_member` (returns `Departure::Left | HostPassed { to } |
+  LastMember`; host passes to the longest-present member; for the last member
+  the room is left unchanged and the caller closes it).
+- `add_media` and `select_media` are host only. Selecting an item starts it
+  paused at 0; selecting the already-active item changes nothing; `None`
+  clears it.
+- `post_chat` by any member.
+- `Revision` goes up by one on every accepted change to members, media, or the
+  active item, and not for no-ops, errors, or chat. Every mutator leaves the
+  room unchanged on error.
+- Playback intents (`Room::apply`) are not built yet; see `PlaybackIntent`.
+
+**PlaybackIntent** [next]: what a member asks for: `Play | Pause | Seek(Millis)`,
+plus `based_on: Revision` (the state the member saw when it acted).
+
+**Chat** [done]: `domain::chat`. `ChatText` (trimmed, non-empty, at most 2,000
+chars; newlines allowed). `ChatMessage { seq, author, author_name, text,
+sent_at: ServerInstant }` copies the author's name so history survives the
+author leaving. `ChatHistory` keeps the last `CHAT_HISTORY_CAPACITY` (500)
+messages; `ChatSeq` starts at 1 and never resets or repeats.
+
+**ClockOffset** [next]: estimated `server - local` offset plus its uncertainty,
+from NTP-style ping samples. `ClockOffset::estimate(samples)` is pure: it picks
+the lowest-round-trip samples.
+
+**Correction** [next]: the client's pure decision of what to do to the local
+player given the room's state, the clock offset, and the player's reported
+position: `None | Seek(Millis) | Play | Pause` (and possibly rate nudging
+later). Thresholds are named constants in `domain`.
+
+## Sync semantics
+
+- **The server is the single authority** for each room's `PlaybackState`.
+  Clients send *intents*, never states. The server applies each intent to the
+  room with its own clock reading, bumps `Revision`, and broadcasts the
+  resulting state to every member, including the one who asked.
+- **Clients render state, they don't predict it.** A client's player follows
+  the last state it received. A client may apply its own intent optimistically
+  for responsiveness, but the server's broadcast always wins.
+- **Ordering:** intents are applied in the order the server receives them.
+  `based_on` lets the server notice a member acting on stale state; what it does
+  with that is an open question (start: apply anyway, last writer wins).
+- **Positions are computed, not streamed.** A `Playing` state carries its
+  anchor (`from`, `since`); every participant computes the current position from
+  its own clock plus the offset estimate. Nobody broadcasts "I'm at 12:03" on a
+  timer.
+- **Clock offset:** each client estimates `server - local` by pinging
+  `ServerTime` and keeping the best (lowest round trip) samples. Re-estimated
+  periodically, since clocks drift.
+- **Drift correction:** on a timer, the client compares the player's actual
+  position with the expected one. Beyond a threshold it seeks; below it, it
+  leaves the player alone. Thresholds live in `domain` as named constants, with
+  tests.
+- **Echo suppression:** applying a remote state to the player makes the player
+  emit play/pause/seek events of its own. Those must not be sent back as new
+  intents, or two clients will ping-pong forever. The client records what it
+  just asked the player to do and classifies each player event as an expected
+  echo or a genuine user action. This classification is pure logic in `domain`.
+- **Same media check:** a room offers a list of media items, each identified
+  by fingerprint, and the host picks the active one. A member checks its local
+  file against the active item's fingerprint before playing; when and how is
+  still open (question 5).
+
+## Ports (traits in `app`)
+
+Server (`app::server::ports`):
+- `IdGenerator` [done]: sync; `room_code()` (may collide; `CreateRoom`
+  retries up to 8 times) and `member_id()`.
+- `RoomRepository` [done]: `insert(room)` (`CodeTaken`) and `update(code, f)`,
+  where `f: FnOnce(&mut Room) -> (T, AfterUpdate)` runs atomically and
+  `AfterUpdate::Delete` removes the room in the same step. There is no
+  get-then-save.
+- `RoomEvents` [next]: deliver a state change or chat to a room's members;
+  implemented by the WebSocket adapter, which also drives the use cases.
+- A `ServerClock` [next] returning `ServerInstant`, once a use case reads the
+  time (chat, playback intents, time sync).
+
+Each port has forwarding impls for `&T` and `Arc<T>`. Fakes and the production
+in-memory store live in `app::testing` (`InMemoryRooms`, `SequentialIds`).
+
+Client (`app::client`): `SessionGateway` (the connection to the server: create /
+join / leave, send intent, send chat, ping), `MediaPlayer` (load, play, pause,
+seek, report position; its events reach the client through the driving event
+loop), `MediaFingerprinter`, and a client-state sink or snapshot the UI reads
+(shape not decided; see Open questions).
+
+## Crate layout
+
+See `CLAUDE.md` for the dependency rules. Planned crates:
+
+| Crate | Side | Status |
+|---|---|---|
+| `domain` | both | [done] (rooms, members, media, chat, playback) |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `LeaveRoom`; client: [next] |
+| `protocol` | both | [done] v1: hello, create room |
+| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, will implement `RoomEvents`) | server | [done] for creating and leaving |
+| `adapter-ws-client` (WebSocket client; implements `SessionGateway`) | client | [next] |
+| `adapter-player-mpv` (drives mpv over its JSON IPC socket; implements `MediaPlayer`) | client | [next], pending open question 1 |
+| `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
+| `adapter-ui-<tech>` (client UI; driving adapter) | client | [later], pending open question 2 |
+| `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
+| `bin-client` | client | [next] |
+
+The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
+production directly, as long as rooms stay ephemeral (same reasoning as an
+in-process cache). A persistent store would be its own adapter.
+
+## Wire protocol (v1)
+
+`protocol::PROTOCOL_VERSION` is 1. Messages are JSON text frames tagged by
+`"type"`.
+- **Client to server:** `hello { protocol_version }`, `create_room {
+  request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`.
+- **Server to client:** `welcome { protocol_version }`, `room_created {
+  request_id, member_id, room }` (a full `RoomSnapshot`: code, host, revision,
+  members, media, active with playback, chat), and `error { request_id, code,
+  message }`.
+- **Error codes:** `unsupported_version`, `hello_required`,
+  `malformed_message`, `invalid_request`, `already_in_room`, `internal`.
+
+Per connection, the server waits for `hello`, then is ready, then in a room.
+- The wrong version gets `unsupported_version` and the connection is closed.
+- Anything else before `hello` gets `hello_required`.
+- Bad JSON or a binary frame gets `malformed_message`, and the connection
+  stays open.
+- A request that fails a domain rule gets `invalid_request`, with the domain
+  error's message.
+- Every inbound message gets exactly one reply.
+- When the connection closes, its member leaves the room.
+
+## Decisions
+
+- Port behavior and dependency direction from `book-converter-rs`'s setup:
+  hexagonal workspace, inward-only crate edges, pure `domain`, ports in `app`,
+  wiring by hand in the composition roots, doctests first, fakes over mocks.
+- **Two composition roots, one `app` crate.** Server and client share `domain`
+  (the playback model and sync math must agree on both sides) and are wired by
+  `bin-server`/`bin-client`. Use cases sit in `app::server` and `app::client`
+  rather than two `app` crates: neither side's use cases pull in infrastructure,
+  so splitting would add crates without separating any dependencies. Split if
+  that stops being true.
+- **`protocol` is a leaf crate of wire DTOs**, the one shared edge between the
+  server and client WebSocket adapters. It depends on no workspace crate, so it
+  can't leak domain types onto the wire, and `domain` stays serde-free.
+- **WebSocket with JSON messages** as the transport, tagged enums
+  (`{"type": "...", ...}`), and a protocol version exchanged on connect. JSON
+  because the messages are tiny and readable in logs; revisit only with a
+  measured reason.
+- **The server is authoritative and stores no media.** Clients send intents;
+  the server orders them and broadcasts state. Media stays on each participant's
+  disk; only a fingerprint is compared.
+- **App-layer ports are async, generics-first, and `Send`** (as in
+  `book-converter-rs`): port methods are declared
+  `fn name(&self, ...) -> impl Future<Output = Result<...>> + Send`, use
+  `#[async_trait]` only for a port that must be `dyn`, and each port gets a
+  forwarding `impl Port for &T`. `app` takes `tokio` as a dev-dependency only.
+
+- **`PlaybackState` carries the media's duration.** Every position it
+  computes is clamped to the end, so no caller (the server's `Room`, the
+  client's drift correction) has to remember to clamp, and seeks past the end
+  are rejected where the state lives. Since fields of a public enum's variants
+  are always public, the invariant needs a struct around the `Phase` enum
+  rather than a bare enum.
+- **Playing at the end is an error, not a restart.** `play` when the position
+  is the end of the media returns `AtEnd`; a member seeks first. A state that
+  plays to the end stays `Playing` with its position clamped there until
+  someone pauses or seeks; nothing needs a timer to flip it to paused.
+- **Repeated intents are no-ops, not errors.** `play` while playing keeps the
+  original anchor (re-anchoring would add rounding jitter for nothing), and
+  `pause` while paused changes nothing. Whether a no-op bumps the room's
+  revision is `Room`'s decision; it can compare states (`PlaybackState: Eq`).
+
+- **A room offers a list of media and has an optional active item** (plan
+  001), replacing the first sketch of one fingerprint per room. Each item is
+  identified by its fingerprint. The `PlaybackState` belongs to the active item
+  and takes its duration, so switching items never carries a position over.
+- **The creator is the host; the host manages media; everyone controls
+  playback and chats** (user decision). Only the host adds media or picks the
+  active item. When the host leaves, the member who has been present longest
+  becomes host (members are kept in join order), so handover never depends on
+  id values.
+- **A room closes when its last member leaves**, with no grace period. The
+  domain reports `Departure::LastMember` without emptying the room (a room is
+  never memberless), and `LeaveRoom` deletes it through
+  `AfterUpdate::Delete` in the same atomic update. Reconnecting is still open
+  (question 6).
+- **Chat keeps the last 500 messages in memory** (user decision), with
+  sequence numbers that keep counting after old ones drop off.
+- **`RoomRepository::update` takes a closure** that returns its result plus
+  keep-or-delete, so check-then-act on a room (leave, then close if empty)
+  can't interleave with another member's change. In-memory implementations run
+  the closure under a `std::sync::Mutex` and return `std::future::ready`;
+  nothing awaits while holding the lock.
+- **The server's id generator lives in `bin-server`** (`ServerIds`: random room
+  codes via `rand`, sequential member ids). Like `book-converter-rs`'s
+  `RandomIds`, minting ids belongs to no adapter, and member ids only need to be
+  unique within one server process, since rooms don't outlive it.
+- **The adapter's connection logic is a pure decision function plus the socket
+  loop.** `decide(state, message)` covers every state and message and only
+  defers to the async use case for `create_room` when ready. The socket loop
+  just sends replies, so adding a message is a compile error until every state
+  handles it.
+- **The cargo used here (1.100) warns about unused dependencies and unused
+  workspace dependencies.** Workspace entries are added only when a crate uses
+  them.
+
+## Open questions
+
+1. **Media player.** Recommendation: drive `mpv` as a separate window over its
+   JSON IPC socket (`--input-ipc-server`). It plays nearly every format, reports
+   position and pause/seek events, and needs no native bindings. Alternatives:
+   embed libmpv or GStreamer in the client window (more integrated, much more
+   platform work). The `MediaPlayer` port keeps this swappable.
+2. **Client UI technology.** Options: a desktop GUI (`egui`/`eframe`, `iced`,
+   or Tauri) beside an mpv window, or a terminal UI (`ratatui`) for room and
+   chat with mpv for video. Affects only `adapter-ui-*` and `bin-client`.
+3. ~~Who may control playback?~~ Answered: everyone controls playback; only
+   the host manages media (see Decisions).
+4. **Stale intents.** When `based_on` is older than the room's revision, apply
+   anyway (last writer wins), or reject and let the client re-decide?
+5. **Fingerprint.** Full-file hash (slow for multi-GB files) vs size + duration
+   + hash of sampled chunks. Mismatch: refuse to join, or warn and allow?
+6. **Reconnecting.** An empty room now closes immediately. Should a dropped
+   client be able to rejoin as the same member (a reconnect token, and a grace
+   period before a room with only disconnected members closes)?
+7. **Waiting for everyone.** Should play wait until every member has loaded the
+   media / buffered (a "ready" barrier), or start immediately?
+8. ~~Chat history~~ Answered: the last 500 messages, in memory.
+9. **Hosting and security.** Where does the server run (one person's machine,
+   a VPS)? TLS (`wss://`) and room-code guessing limits follow from that.

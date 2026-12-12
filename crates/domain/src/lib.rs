@@ -1,0 +1,12 @@
+//! The domain model: rooms, members, playback state, sync math, and chat.
+//!
+//! Pure and shared by server and client. No I/O, no async, no serde, no clock
+//! reads, no id or random generation. See `docs/architecture.md`.
+
+pub mod chat;
+pub mod ids;
+pub mod media;
+pub mod member;
+pub mod playback;
+pub mod room;
+pub mod time;

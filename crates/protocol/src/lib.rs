@@ -1,0 +1,221 @@
+//! The wire contract between the server and client WebSocket adapters: JSON
+//! messages as serde types. Data only; adapters map these to and from domain
+//! types.
+
+use serde::{Deserialize, Serialize};
+
+/// The protocol version both sides must agree on in `hello`/`welcome`.
+///
+/// Bump it only for incompatible changes; see the `wire-protocol` skill's
+/// compatibility rules.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Messages a client sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    Hello {
+        protocol_version: u32,
+    },
+    CreateRoom {
+        request_id: u64,
+        display_name: String,
+        media: Vec<MediaItemDto>,
+    },
+}
+
+/// Messages the server sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Welcome {
+        protocol_version: u32,
+    },
+    RoomCreated {
+        request_id: u64,
+        member_id: u64,
+        room: RoomSnapshot,
+    },
+    Error {
+        request_id: Option<u64>,
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+/// Machine-readable reason in an `error` message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    UnsupportedVersion,
+    HelloRequired,
+    MalformedMessage,
+    InvalidRequest,
+    AlreadyInRoom,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItemDto {
+    pub fingerprint: String,
+    pub title: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberDto {
+    pub id: u64,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSnapshot {
+    pub code: String,
+    pub host: u64,
+    pub revision: u64,
+    pub members: Vec<MemberDto>,
+    pub media: Vec<MediaItemDto>,
+    pub active: Option<ActiveMediaDto>,
+    pub chat: Vec<ChatMessageDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveMediaDto {
+    pub fingerprint: String,
+    pub playback: PlaybackDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PlaybackDto {
+    Paused { at_ms: u64 },
+    Playing { from_ms: u64, since_server_ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageDto {
+    pub seq: u64,
+    pub author: u64,
+    pub author_name: String,
+    pub text: String,
+    pub sent_at_server_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+
+    fn assert_wire<T>(value: &T, json: &str)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(serde_json::to_string(value).unwrap(), json);
+        assert_eq!(&serde_json::from_str::<T>(json).unwrap(), value);
+    }
+
+    fn item() -> MediaItemDto {
+        MediaItemDto {
+            fingerprint: "sha256:abc".into(),
+            title: "Movie".into(),
+            duration_ms: 5_400_000,
+        }
+    }
+
+    #[test]
+    fn hello() {
+        assert_wire(
+            &ClientMessage::Hello {
+                protocol_version: 1,
+            },
+            r#"{"type":"hello","protocol_version":1}"#,
+        );
+    }
+
+    #[test]
+    fn create_room() {
+        assert_wire(
+            &ClientMessage::CreateRoom {
+                request_id: 7,
+                display_name: "Ana".into(),
+                media: vec![item()],
+            },
+            r#"{"type":"create_room","request_id":7,"display_name":"Ana","media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}]}"#,
+        );
+    }
+
+    #[test]
+    fn welcome() {
+        assert_wire(
+            &ServerMessage::Welcome {
+                protocol_version: 1,
+            },
+            r#"{"type":"welcome","protocol_version":1}"#,
+        );
+    }
+
+    #[test]
+    fn room_created() {
+        let room = RoomSnapshot {
+            code: "K7Q2XM".into(),
+            host: 1,
+            revision: 0,
+            members: vec![MemberDto {
+                id: 1,
+                display_name: "Ana".into(),
+            }],
+            media: vec![item()],
+            active: Some(ActiveMediaDto {
+                fingerprint: "sha256:abc".into(),
+                playback: PlaybackDto::Playing {
+                    from_ms: 1000,
+                    since_server_ms: 50000,
+                },
+            }),
+            chat: vec![ChatMessageDto {
+                seq: 1,
+                author: 1,
+                author_name: "Ana".into(),
+                text: "hi".into(),
+                sent_at_server_ms: 49000,
+            }],
+        };
+        assert_wire(
+            &ServerMessage::RoomCreated {
+                request_id: 7,
+                member_id: 1,
+                room,
+            },
+            r#"{"type":"room_created","request_id":7,"member_id":1,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]}}"#,
+        );
+    }
+
+    #[test]
+    fn active_media_paused() {
+        assert_wire(
+            &ActiveMediaDto {
+                fingerprint: "sha256:abc".into(),
+                playback: PlaybackDto::Paused { at_ms: 0 },
+            },
+            r#"{"fingerprint":"sha256:abc","playback":{"state":"paused","at_ms":0}}"#,
+        );
+    }
+
+    #[test]
+    fn error() {
+        assert_wire(
+            &ServerMessage::Error {
+                request_id: None,
+                code: ErrorCode::HelloRequired,
+                message: "send hello first".into(),
+            },
+            r#"{"type":"error","request_id":null,"code":"hello_required","message":"send hello first"}"#,
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_type_and_missing_field() {
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"nope"}"#).is_err());
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"hello"}"#).is_err());
+    }
+}

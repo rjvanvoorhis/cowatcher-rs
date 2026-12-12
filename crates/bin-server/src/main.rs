@@ -1,0 +1,50 @@
+//! `cowatcher-server`: wires the room use cases to the WebSocket adapter and
+//! serves it.
+
+mod ids;
+
+use adapter_ws_server::{Handlers, router};
+use anyhow::Context;
+use app::server::create_room::CreateRoom;
+use app::server::leave_room::LeaveRoom;
+use app::testing::InMemoryRooms;
+use clap::Parser;
+use ids::ServerIds;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+struct Args {
+    /// Address to listen on.
+    #[arg(long, env = "COWATCHER_BIND", default_value = "127.0.0.1:7878")]
+    bind: SocketAddr,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let args = Args::parse();
+
+    // Rooms are ephemeral: the in-memory store is the production store.
+    let rooms = Arc::new(InMemoryRooms::new());
+    let handlers = Handlers {
+        create_room: CreateRoom::new(rooms.clone(), ServerIds::new()),
+        leave_room: LeaveRoom::new(rooms),
+    };
+
+    let listener = tokio::net::TcpListener::bind(args.bind)
+        .await
+        .with_context(|| format!("binding {}", args.bind))?;
+    tracing::info!("listening on ws://{}/ws", listener.local_addr()?);
+    axum::serve(listener, router(handlers))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
