@@ -24,9 +24,11 @@ dependencies only point inward**. The goal is clean, testable, *idiomatic*
 Rust. If a hexagonal convention fights idiomatic Rust, idiomatic Rust wins; say
 so and explain the tradeoff.
 
-Full model (use cases, domain types, ports, sync semantics, decisions, open
-questions):
-@docs/architecture.md
+The full model (use cases, domain types, ports, sync semantics, wire
+protocol, decisions, open questions) is in `docs/architecture.md`. It is not
+loaded automatically, to keep every session's context small: read the
+sections a task touches before designing or changing behavior, and always
+before writing a plan.
 
 ## Crates and dependency direction
 
@@ -79,13 +81,23 @@ automatically); edition 2024 needs 1.85+. Building also needs a C linker
 ## Commands
 
 ```
-cargo fmt --all
-cargo clippy --workspace --all-targets      # pedantic is on; keep it clean
-cargo test --workspace
-python3 -I scripts/check-deps.py            # dependency-direction check
+scripts/check.sh      # fmt, clippy (-D warnings), test, dependency direction
+scripts/check.sh -v   # same, with the output of passing steps
 ```
 
-Slash commands: `/check` (all of the above), `/review-arch` (review a diff
+`check.sh` prints one line per passing step and the full output only of a
+failing one; prefer it over running the four commands by hand, and while
+iterating, scope to one crate (`cargo test -p domain`, `cargo clippy -p
+domain --all-targets`).
+
+Lints do part of the architecture review mechanically: `unwrap_used` and
+`expect_used` warn outside tests (a documented invariant gets an
+`#[expect(..., reason = "...")]`), and `crates/domain/clippy.toml` and
+`crates/app/clippy.toml` ban clock reads, file and socket I/O, environment
+reads, and threads in those crates. Clippy reads only the nearest
+`clippy.toml`, so those two files repeat the workspace `clippy.toml`.
+
+Slash commands: `/check` (runs `check.sh` and fixes failures), `/review-arch` (review a diff
 against these rules), `/new-use-case`, `/new-domain-type`, `/write-plan` and
 `/implement-plan` (model-routing workflow: a strong-model session authors a
 plan in `docs/plans/`, the `plan-implementer` agent, a cheaper model,

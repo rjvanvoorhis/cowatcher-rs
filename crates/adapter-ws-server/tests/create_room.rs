@@ -1,5 +1,11 @@
 //! End-to-end tests over a real socket.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside #[test] fns; a panic is the failure report"
+)]
+
 use adapter_ws_server::{Handlers, router};
 use app::server::create_room::CreateRoom;
 use app::server::leave_room::LeaveRoom;

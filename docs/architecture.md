@@ -275,6 +275,14 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **The cargo used here (1.100) warns about unused dependencies and unused
   workspace dependencies.** Workspace entries are added only when a crate uses
   them.
+- **Mechanical rules are enforced by tools, not by review.** Clippy bans
+  clock reads, file and socket I/O, environment reads, and threads in
+  `domain` and `app` (`crates/{domain,app}/clippy.toml`), and warns on
+  `unwrap`/`expect` outside tests; `check-deps.py` guards crate edges;
+  `scripts/check.sh` runs everything with terse output. This keeps LLM review
+  and verification for design questions, and keeps check output small in an
+  LLM's context. For the same reason `CLAUDE.md` no longer imports this file:
+  it is read on demand.
 
 ## Open questions
 

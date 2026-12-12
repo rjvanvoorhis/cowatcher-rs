@@ -1,0 +1,5 @@
+# Workspace-wide clippy settings. Clippy uses the nearest clippy.toml walking
+# up from each crate, so crates/domain and crates/app have their own copies:
+# keep these two lines in sync with them.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

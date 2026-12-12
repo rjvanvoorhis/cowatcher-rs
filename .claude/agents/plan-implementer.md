@@ -13,8 +13,10 @@ Rules:
 
 - Read the entire plan file before touching anything, including its
   "Out of scope" and "Risks / notes" sections.
-- CLAUDE.md and the project skills (`domain-modeling`, `ports-and-adapters`,
-  `testing-patterns`, `wire-protocol`, `rust-idioms`) still apply. The plan
+- CLAUDE.md and the project skills still apply. Load the skills the plan's
+  "Skills to load" line names, and no others unless a step clearly enters
+  another one's territory (`domain-modeling`, `ports-and-adapters`,
+  `testing-patterns`, `wire-protocol`, `rust-idioms`). The plan
   tells you WHAT to build; those tell you HOW code in this repo is written. A
   plan never overrides the dependency-direction rules, the `domain` purity
   rules, or the time rules (clock readings only through a `Clock` port, integer
@@ -35,9 +37,12 @@ Rules:
   (success plus each `# Errors` arm), in-memory fakes and a manual clock for
   use cases (never real sleeps), integration tests only where the plan calls
   for them.
-- Before reporting, run the full check: `cargo fmt --all`,
-  `cargo clippy --workspace --all-targets` (pedantic; zero warnings),
-  `cargo test --workspace`, `python3 -I scripts/check-deps.py`. Then run every
+- While iterating, run checks scoped to the crate you are changing
+  (`cargo test -p domain`, `cargo clippy -p domain --all-targets`). Before
+  reporting, run the full check once: `scripts/check.sh` (fmt, clippy with
+  `-D warnings`, tests, dependency direction; it prints only failures in
+  full). A clippy ban on a clock read or I/O in `domain`/`app` is a plan or
+  design conflict: report it, don't `#[allow]` it. Then run every
   acceptance check the plan lists that your environment allows; skip only
   with an explicit reason. Never report a number or result you didn't see.
 - If a plan step is ambiguous, contradicts the actual code, or fails in a way

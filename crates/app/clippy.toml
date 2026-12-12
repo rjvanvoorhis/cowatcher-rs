@@ -1,0 +1,24 @@
+# `app` is orchestration only: time comes through a Clock port as integer ms, and I/O,
+# environment, and threads belong to adapters and bin-*. Clippy reads only
+# the nearest clippy.toml, so this repeats the workspace settings too.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "read time through the Clock port" },
+    { path = "std::time::SystemTime::now", reason = "read time through the Clock port" },
+    { path = "std::thread::sleep", reason = "no blocking or real sleeps; use a manual clock in tests" },
+    { path = "std::thread::spawn", reason = "tasks are spawned by adapters or bin-*" },
+    { path = "std::env::var", reason = "configuration is read in bin-*" },
+    { path = "std::env::var_os", reason = "configuration is read in bin-*" },
+    { path = "std::fs::read", reason = "I/O belongs to adapters" },
+    { path = "std::fs::read_to_string", reason = "I/O belongs to adapters" },
+    { path = "std::fs::write", reason = "I/O belongs to adapters" },
+]
+disallowed-types = [
+    { path = "std::time::Instant", reason = "use ServerInstant / LocalInstant via the Clock port" },
+    { path = "std::time::SystemTime", reason = "use ServerInstant / LocalInstant via the Clock port" },
+    { path = "std::fs::File", reason = "I/O belongs to adapters" },
+    { path = "std::net::TcpStream", reason = "I/O belongs to adapters" },
+    { path = "std::net::TcpListener", reason = "I/O belongs to adapters" },
+]

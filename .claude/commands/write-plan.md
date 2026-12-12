@@ -23,6 +23,9 @@ agent and `/implement-plan` rely on:
 - **Context / why**: the problem, the facts motivating it, and any
   non-obvious findings the implementer must not rediscover (cite
   architecture.md or external sources).
+- **Skills to load**: the project skills the implementer needs (for
+  example `domain-modeling, testing-patterns`). It loads only these, so name
+  every one whose rules the steps depend on.
 - **Files to touch (and nothing else)**: exact paths with their crate/layer and
   side (server/client/shared), plus an explicit list of what must NOT be
   modified. Name any new port, protocol message, or dependency edge explicitly;
@@ -39,6 +42,13 @@ agent and `/implement-plan` rely on:
 - **Risks / notes for the implementer**: likely failure modes and what to
   check before concluding the approach is broken.
 - **Routing log**: empty section, filled in at verification time.
+
+Keep the plan lean: the implementer reads all of it. Cite
+`docs/architecture.md` and the skills by section ("see Sync semantics,
+drift correction") instead of copying them, and spend the words on what
+only you found out: exact signatures, verified library facts, boundary
+values, traps. Don't restate what the `/check` suite and lints already
+enforce.
 
 A good test: could a competent engineer with no context on this repo execute
 the plan without asking you anything? If not, the plan is not done.

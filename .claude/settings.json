@@ -1,6 +1,8 @@
 {
   "permissions": {
     "allow": [
+      "Bash(scripts/check.sh)",
+      "Bash(scripts/check.sh -v)",
       "Bash(cargo fmt:*)",
       "Bash(cargo clippy:*)",
       "Bash(cargo test:*)",
@@ -11,7 +13,10 @@
       "Bash(python3 -I scripts/check-deps.py)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
-      "Bash(git log:*)"
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(ls:*)",
+      "Bash(wc:*)"
     ]
   }
 }

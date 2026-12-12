@@ -1,14 +1,20 @@
 ---
 description: Review the current changes (or a given path/ref) against the architecture rules
 argument-hint: [path or git ref, default: uncommitted changes]
-allowed-tools: Bash(git diff:*), Bash(git status:*), Bash(git log:*), Bash(python3 -I scripts/check-deps.py), Read, Grep, Glob
+allowed-tools: Bash(git diff:*), Bash(git status:*), Bash(git log:*), Bash(python3 -I scripts/check-deps.py), Bash(cargo clippy:*), Read, Grep, Glob
 ---
 
 Review `$ARGUMENTS` (if empty, the uncommitted diff: `git diff` and `git status`)
 against `CLAUDE.md`, `docs/architecture.md`, and the skills `domain-modeling`,
 `ports-and-adapters`, `wire-protocol`, and `rust-idioms`.
 
-Run `python3 -I scripts/check-deps.py` first. Then check, in order:
+Run `python3 -I scripts/check-deps.py` and `cargo clippy --workspace
+--all-targets --quiet --message-format short` first: between them they catch
+forbidden dependency edges and external crates, clock reads, I/O, env and
+threads in `domain`/`app`, and unwrap/expect outside tests. Report what they
+find, and in the steps below don't hunt by hand for what they already cover;
+do flag any new `#[allow]`/`#[expect]` that switches one of them off. Then
+check, in order:
 
 1. **Dependency direction:** new `Cargo.toml` edges, new external crates in
    `domain`/`app`/`protocol`, adapter-to-adapter use, one `bin-*` depending on
