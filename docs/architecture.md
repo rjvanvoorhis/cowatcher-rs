@@ -28,7 +28,9 @@ User-stated context that drives the client and hosting decisions:
 - **The partner's setup must be minimal:** a zip with the client and
   `mpv.exe`; unzip, double-click, and enter a name and room code. The server
   URL and the passphrase come preconfigured (baked in at build time). An unsigned
-  executable's one-time SmartScreen prompt is accepted.
+  executable's one-time SmartScreen prompt is accepted. The partner
+  double-clicks `cowatcher.exe` (the window; `cowatcher-client.exe` is the
+  terminal mode).
 - **Media:** one user shares the exact file with the other, so copies are
   byte-identical.
 
@@ -60,8 +62,9 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
    The Windows build itself is done (plans 013, 014):
-   `scripts/check-windows.sh` builds the client on Linux or Windows; the zip
-   is still to do.
+   `scripts/check-windows.sh` builds the client on Linux or Windows. The
+   window is done (first version, plan 020). The zip and deployment are
+   still to do.
 7. **Reconnecting** [done] (open question 6, answered; see Decisions). Plan 015
    [done]: domain (seats with a reconnect token and connected/disconnected
    presence, auto-pause, grace expiry) and the server use cases. Plan 016
@@ -321,9 +324,9 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room`; reconnects and rejoins on transport loss (`Timing`, `connect_with`) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
-| `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
+| `adapter-ui-egui` (the window: setup, room, members, chat, playback; a driving adapter; `UiHandle` + `UiAction` + `Screen`) | client | [done] first version (plan 020) |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [next]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
+| `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [done]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -601,6 +604,23 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   - **On Windows the window mode opens no console.** It logs to a file
     next to the `.exe`, so problems can be sent to the owner. The terminal
     mode logs to the terminal.
+- **The window runs on the main thread and the session on tokio** (plan
+  020).
+  - eframe runs on the main thread. `main` builds a multi-thread tokio
+    runtime by hand and spawns `bin_client::window::control` on it.
+  - The window sends `UiAction`s (start, play/pause, chat, leave) over an
+    unbounded channel. The session side publishes a `Screen` snapshot into
+    a shared `Arc<Mutex<Screen>>`, rebuilt in `after` after every input,
+    ticks included.
+  - The `egui::Context` is created in `UiHandle` and passed to
+    `run_native_ext`, so `UiHandle::show` can `request_repaint` from any
+    thread.
+  - Closing the window ends the action channel, which leaves the room.
+  - On Windows the log goes to `cowatcher.log` next to the `.exe`,
+    replaced each run (the temp dir if there is no usable exe folder).
+  - Pinned `eframe =0.37.0` (0.38 was under the two-week age rule) and
+    `rfd =0.18.0` (xdg-portal, no GTK), both only in `adapter-ui-egui`.
+  - The model module is pure and tested; rendering is checked by hand.
 - **Chat over the video** (plan 018). The session shows other members'
   messages only (never your own echo, never a stale one) as `Name: text`
   through `MediaPlayer::show_text`, for 6 s, cut to 200 characters plus

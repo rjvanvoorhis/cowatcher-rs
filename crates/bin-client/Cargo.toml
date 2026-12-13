@@ -12,12 +12,17 @@ path = "src/lib.rs"
 name = "cowatcher-client"
 path = "src/main.rs"
 
+[[bin]]
+name = "cowatcher"
+path = "src/bin/cowatcher.rs"
+
 [dependencies]
 app.workspace = true
 domain.workspace = true
 adapter-ws-client.workspace = true
 adapter-player-mpv.workspace = true
 adapter-fingerprint.workspace = true
+adapter-ui-egui.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 clap.workspace = true
 anyhow.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "adapter-ui-egui"
+description = "Client window (egui/eframe): join or create, members, chat, playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[lints]
+workspace = true

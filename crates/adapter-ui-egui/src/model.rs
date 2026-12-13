@@ -1,0 +1,532 @@
+//! The window's pure model: the setup form and its validation, the screens
+//! the window shows, and the text helpers. No egui types here, so all of it is
+//! tested without a window.
+
+use app::client::session::{ClientInput, Notice};
+use domain::ids::{RoomCode, RoomCodeError};
+use domain::media::MediaItem;
+use domain::member::{DisplayName, MemberError};
+use domain::playback::Phase;
+use domain::time::Millis;
+use domain::view::RoomView;
+use std::path::{Path, PathBuf};
+
+/// What the window asks the session side to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    /// Create (no `join`) or join a room with this file.
+    Start(Start),
+    /// Play, pause, or chat (`ClientInput::Request(..)` / `ClientInput::Chat(..)`).
+    Input(ClientInput),
+    /// Leave the room (the window stays open).
+    Leave,
+}
+
+/// A validated request to create or join a room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Start {
+    pub name: DisplayName,
+    /// The room to join; `None` creates a room.
+    pub join: Option<RoomCode>,
+    pub file: PathBuf,
+}
+
+/// The setup form as typed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupForm {
+    pub name: String,
+    /// Join a room (true) or create one (false).
+    pub join: bool,
+    pub code: String,
+    pub file: Option<PathBuf>,
+}
+
+/// One thing wrong with the setup form.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetupProblem {
+    #[error("Name: {0}")]
+    Name(MemberError),
+    #[error("Room code: {0}")]
+    Code(RoomCodeError),
+    #[error("Choose the file to watch")]
+    NoFile,
+    #[error("{} is not a file", .0.display())]
+    NotAFile(PathBuf),
+}
+
+impl SetupForm {
+    /// Checks the form and builds the request. `is_file` is passed in so this
+    /// stays pure (the window passes `Path::is_file`). The room code is only
+    /// checked when joining.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use adapter_ui_egui::SetupForm;
+    /// use std::path::PathBuf;
+    ///
+    /// let form = SetupForm {
+    ///     name: "Ana".into(),
+    ///     join: true,
+    ///     code: "k7q-2xm".into(),
+    ///     file: Some(PathBuf::from("film.mkv")),
+    /// };
+    /// let start = form.validate(|_| true).unwrap();
+    /// assert_eq!(start.join.unwrap().as_str(), "K7Q2XM");
+    ///
+    /// // Creating ignores the code.
+    /// let create = SetupForm { join: false, ..form };
+    /// assert_eq!(create.validate(|_| true).unwrap().join, None);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Every problem at once ([`SetupProblem`]), so the window can list them all:
+    ///
+    /// ```
+    /// use adapter_ui_egui::{SetupForm, SetupProblem};
+    /// use std::path::PathBuf;
+    ///
+    /// let form = SetupForm { join: true, ..SetupForm::default() };
+    /// let problems = form.validate(|_| true).unwrap_err();
+    /// assert!(matches!(problems[..], [
+    ///     SetupProblem::Name(_),
+    ///     SetupProblem::Code(_),
+    ///     SetupProblem::NoFile,
+    /// ]));
+    ///
+    /// let form = SetupForm {
+    ///     name: "Ana".into(),
+    ///     file: Some(PathBuf::from("missing.mkv")),
+    ///     ..SetupForm::default()
+    /// };
+    /// assert_eq!(
+    ///     form.validate(|_| false).unwrap_err(),
+    ///     vec![SetupProblem::NotAFile(PathBuf::from("missing.mkv"))],
+    /// );
+    /// ```
+    pub fn validate(&self, is_file: impl Fn(&Path) -> bool) -> Result<Start, Vec<SetupProblem>> {
+        let mut problems = Vec::new();
+        let name = DisplayName::parse(&self.name)
+            .map_err(|e| problems.push(SetupProblem::Name(e)))
+            .ok();
+        let join = if self.join {
+            RoomCode::parse(&self.code)
+                .map_err(|e| problems.push(SetupProblem::Code(e)))
+                .ok()
+        } else {
+            None
+        };
+        let file = match &self.file {
+            None => {
+                problems.push(SetupProblem::NoFile);
+                None
+            }
+            Some(path) if !is_file(path) => {
+                problems.push(SetupProblem::NotAFile(path.clone()));
+                None
+            }
+            Some(path) => Some(path.clone()),
+        };
+        match (name, file) {
+            (Some(name), Some(file)) if problems.is_empty() => Ok(Start { name, join, file }),
+            _ => Err(problems),
+        }
+    }
+}
+
+/// What the window shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    /// The form; `error` is why the last start failed.
+    Setup { error: Option<String> },
+    /// Connecting and creating or joining.
+    Starting,
+    /// In a room.
+    Room(RoomScreen),
+    /// The session ended.
+    Ended { message: String },
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Screen::Setup { error: None }
+    }
+}
+
+/// A snapshot of the room for the window, built from the session's accessors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomScreen {
+    pub code: String,
+    /// In join order.
+    pub members: Vec<MemberRow>,
+    /// Oldest first.
+    pub chat: Vec<ChatLine>,
+    pub online: bool,
+    /// The active item's phase is `Playing`.
+    pub playing: bool,
+    pub position: Option<Millis>,
+    /// The active item's duration.
+    pub duration: Option<Millis>,
+    /// The active item's title.
+    pub title: Option<String>,
+    /// An active item exists and isn't the local file.
+    pub mismatch: bool,
+    /// The latest notice's text.
+    pub status: Option<String>,
+}
+
+/// One row of the members list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    pub name: String,
+    pub host: bool,
+    pub me: bool,
+    pub connected: bool,
+}
+
+/// One line of chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLine {
+    pub name: String,
+    pub text: String,
+}
+
+impl RoomScreen {
+    /// Builds the snapshot. `active_is_local` is the session's answer to
+    /// "does the local file match the active item".
+    #[must_use]
+    pub fn new(
+        view: &RoomView,
+        online: bool,
+        position: Option<Millis>,
+        active_is_local: bool,
+        status: Option<String>,
+    ) -> RoomScreen {
+        let members = view
+            .members()
+            .iter()
+            .map(|member| MemberRow {
+                name: member.name.to_string(),
+                host: member.id == view.host(),
+                me: member.id == view.me(),
+                connected: view.is_connected(member.id),
+            })
+            .collect();
+        let chat = view
+            .chat()
+            .iter()
+            .map(|message| ChatLine {
+                name: message.author_name.to_string(),
+                text: message.text.as_str().to_owned(),
+            })
+            .collect();
+        let active = view.active();
+        let item = active.and_then(|active| {
+            view.media()
+                .iter()
+                .find(|item| item.fingerprint() == active.fingerprint())
+        });
+        RoomScreen {
+            code: view.code().to_string(),
+            members,
+            chat,
+            online,
+            playing: active
+                .is_some_and(|active| matches!(active.playback().phase(), Phase::Playing { .. })),
+            position,
+            duration: item.map(MediaItem::duration),
+            title: item.map(|item| item.title().to_string()),
+            mismatch: active.is_some() && !active_is_local,
+            status,
+        }
+    }
+}
+
+/// The status-line text for a notice; `None` for chat, which the chat list shows.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::notice_text;
+/// use app::client::session::Notice;
+///
+/// assert_eq!(notice_text(&Notice::Rejoined).as_deref(), Some("Reconnected"));
+/// ```
+#[must_use]
+pub fn notice_text(notice: &Notice) -> Option<String> {
+    match notice {
+        Notice::Chat(_) => None,
+        Notice::Rejected(rejection) => Some(format!("The server refused: {}", rejection.message)),
+        Notice::MediaMismatch { .. } => {
+            Some("The room switched to a different file; your player is held paused".to_owned())
+        }
+        Notice::ConnectionLost => Some("Connection lost; reconnecting\u{2026} (paused)".to_owned()),
+        Notice::Rejoined => Some("Reconnected".to_owned()),
+        Notice::NotConnected => Some("Not connected; that wasn't sent".to_owned()),
+        Notice::MemberDropped { member } => Some(format!("{} lost their connection", member.name)),
+        Notice::MemberBack { member } => Some(format!("{} is back", member.name)),
+    }
+}
+
+/// A position as `m:ss` (under an hour) or `h:mm:ss`; seconds are floored.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::clock_text;
+/// use domain::time::Millis;
+///
+/// assert_eq!(clock_text(Millis(59_999)), "0:59");
+/// assert_eq!(clock_text(Millis(3_600_000)), "1:00:00");
+/// ```
+#[must_use]
+pub fn clock_text(at: Millis) -> String {
+    let total = at.0 / 1_000;
+    let (hours, minutes, seconds) = (total / 3_600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app::client::ports::{RejectReason, Rejection};
+    use domain::chat::{ChatMessage, ChatSeq, ChatText};
+    use domain::ids::MemberId;
+    use domain::media::{MediaFingerprint, MediaTitle};
+    use domain::member::Member;
+    use domain::playback::PlaybackState;
+    use domain::room::{ActiveMedia, Revision};
+    use domain::time::ServerInstant;
+    use domain::view::RoomViewParts;
+
+    fn member(id: u64, name: &str) -> Member {
+        Member {
+            id: MemberId(id),
+            name: DisplayName::parse(name).unwrap(),
+        }
+    }
+
+    fn view(playing: bool, active: bool) -> RoomView {
+        let film = MediaFingerprint::parse("film").unwrap();
+        let item = MediaItem::new(
+            film.clone(),
+            MediaTitle::parse("Film").unwrap(),
+            Millis(5_400_000),
+        )
+        .unwrap();
+        let state = if playing {
+            PlaybackState::playing(Millis(0), ServerInstant(0), Millis(5_400_000)).unwrap()
+        } else {
+            PlaybackState::paused(Millis(0), Millis(5_400_000)).unwrap()
+        };
+        RoomView::new(RoomViewParts {
+            code: RoomCode::parse("K7Q2XM").unwrap(),
+            me: MemberId(2),
+            host: MemberId(1),
+            revision: Revision(1),
+            members: vec![member(1, "Ana"), member(2, "Bo")],
+            disconnected: vec![MemberId(1)],
+            media: vec![item],
+            active: active.then(|| ActiveMedia::new(film, state)),
+            chat: vec![ChatMessage {
+                seq: ChatSeq(1),
+                author: MemberId(1),
+                author_name: DisplayName::parse("Ana").unwrap(),
+                text: ChatText::parse("hi").unwrap(),
+                sent_at: ServerInstant(5),
+            }],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn valid_create_has_no_join() {
+        let form = SetupForm {
+            name: "Ana".into(),
+            join: false,
+            code: "garbage".into(),
+            file: Some(PathBuf::from("f.mkv")),
+        };
+        let start = form.validate(|_| true).unwrap();
+        assert_eq!(start.join, None);
+        assert_eq!(start.name.as_str(), "Ana");
+        assert_eq!(start.file, PathBuf::from("f.mkv"));
+    }
+
+    #[test]
+    fn valid_join_parses_the_code() {
+        let form = SetupForm {
+            name: "Bo".into(),
+            join: true,
+            code: "k7q-2xm".into(),
+            file: Some(PathBuf::from("f.mkv")),
+        };
+        let start = form.validate(|_| true).unwrap();
+        assert_eq!(start.join, Some(RoomCode::parse("K7Q2XM").unwrap()));
+    }
+
+    #[test]
+    fn an_empty_join_form_reports_every_problem() {
+        let form = SetupForm {
+            join: true,
+            ..SetupForm::default()
+        };
+        let problems = form.validate(|_| true).unwrap_err();
+        assert_eq!(
+            problems,
+            vec![
+                SetupProblem::Name(MemberError::EmptyName),
+                SetupProblem::Code(RoomCodeError::WrongLength { found: 0 }),
+                SetupProblem::NoFile,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_not_a_file() {
+        let form = SetupForm {
+            name: "Ana".into(),
+            file: Some(PathBuf::from("nope.mkv")),
+            ..SetupForm::default()
+        };
+        assert_eq!(
+            form.validate(|_| false).unwrap_err(),
+            vec![SetupProblem::NotAFile(PathBuf::from("nope.mkv"))]
+        );
+    }
+
+    #[test]
+    fn problems_read_as_sentences() {
+        assert_eq!(SetupProblem::NoFile.to_string(), "Choose the file to watch");
+        assert_eq!(
+            SetupProblem::NotAFile(PathBuf::from("x.mkv")).to_string(),
+            "x.mkv is not a file"
+        );
+        assert!(
+            SetupProblem::Name(MemberError::EmptyName)
+                .to_string()
+                .starts_with("Name: ")
+        );
+        assert!(
+            SetupProblem::Code(RoomCodeError::WrongLength { found: 1 })
+                .to_string()
+                .starts_with("Room code: ")
+        );
+    }
+
+    #[test]
+    fn clock_text_boundaries() {
+        let rows = [
+            (0, "0:00"),
+            (59_999, "0:59"),
+            (60_000, "1:00"),
+            (3_599_999, "59:59"),
+            (3_600_000, "1:00:00"),
+            (5_400_000, "1:30:00"),
+        ];
+        for (ms, want) in rows {
+            assert_eq!(clock_text(Millis(ms)), want, "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn room_screen_flags_and_rows() {
+        let screen = RoomScreen::new(&view(false, true), true, Some(Millis(1_000)), true, None);
+        assert_eq!(screen.code, "K7Q2XM");
+        assert_eq!(
+            screen.members,
+            vec![
+                MemberRow {
+                    name: "Ana".into(),
+                    host: true,
+                    me: false,
+                    connected: false
+                },
+                MemberRow {
+                    name: "Bo".into(),
+                    host: false,
+                    me: true,
+                    connected: true
+                },
+            ]
+        );
+        assert_eq!(
+            screen.chat,
+            vec![ChatLine {
+                name: "Ana".into(),
+                text: "hi".into()
+            }]
+        );
+        assert!(screen.online);
+        assert!(!screen.playing);
+        assert_eq!(screen.position, Some(Millis(1_000)));
+        assert_eq!(screen.duration, Some(Millis(5_400_000)));
+        assert_eq!(screen.title.as_deref(), Some("Film"));
+        assert!(!screen.mismatch);
+    }
+
+    #[test]
+    fn room_screen_playing() {
+        assert!(RoomScreen::new(&view(true, true), true, None, true, None).playing);
+    }
+
+    #[test]
+    fn mismatch_needs_an_active_item() {
+        assert!(RoomScreen::new(&view(false, true), true, None, false, None).mismatch);
+        let none = RoomScreen::new(&view(false, false), true, None, false, Some("x".into()));
+        assert!(!none.mismatch);
+        assert!(!none.playing);
+        assert_eq!(none.title, None);
+        assert_eq!(none.duration, None);
+        assert_eq!(none.status.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn notice_texts() {
+        let bo = member(2, "Bo");
+        let film = MediaFingerprint::parse("film").unwrap();
+        let chat = ChatMessage {
+            seq: ChatSeq(1),
+            author: MemberId(2),
+            author_name: bo.name.clone(),
+            text: ChatText::parse("hi").unwrap(),
+            sent_at: ServerInstant(0),
+        };
+        let rows = [
+            (
+                Notice::Rejected(Rejection {
+                    reason: RejectReason::Internal,
+                    message: "no".into(),
+                }),
+                Some("The server refused: no"),
+            ),
+            (
+                Notice::MediaMismatch { active: film },
+                Some("The room switched to a different file; your player is held paused"),
+            ),
+            (Notice::Chat(chat), None),
+            (
+                Notice::ConnectionLost,
+                Some("Connection lost; reconnecting\u{2026} (paused)"),
+            ),
+            (Notice::Rejoined, Some("Reconnected")),
+            (
+                Notice::NotConnected,
+                Some("Not connected; that wasn't sent"),
+            ),
+            (
+                Notice::MemberDropped { member: bo.clone() },
+                Some("Bo lost their connection"),
+            ),
+            (Notice::MemberBack { member: bo }, Some("Bo is back")),
+        ];
+        for (notice, want) in rows {
+            assert_eq!(notice_text(&notice).as_deref(), want, "{notice:?}");
+        }
+    }
+}

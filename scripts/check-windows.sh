@@ -59,17 +59,20 @@ step() {
     fi
 }
 
-# Fails, printing the names, if the .exe imports a C or C++ runtime DLL
+# Fails, printing the names, if either .exe imports a C or C++ runtime DLL
 # (MinGW's or MSVC's) that would have to ship in the zip.
 no_runtime_dlls() {
-    local imports
-    imports=$("$objdump" -p "target/$target/release/cowatcher-client.exe") || return 1
-    local bad
-    bad=$(grep 'DLL Name:' <<<"$imports" | grep -iE 'libgcc|libwinpthread|libstdc\+\+|vcruntime|msvcp|ucrtbase|api-ms-win-crt-')
-    if [[ -n "$bad" ]]; then
-        echo "$bad"
-        return 1
-    fi
+    local exe imports bad status=0
+    for exe in cowatcher-client cowatcher; do
+        imports=$("$objdump" -p "target/$target/release/$exe.exe") || return 1
+        bad=$(grep 'DLL Name:' <<<"$imports" | grep -iE 'libgcc|libwinpthread|libstdc\+\+|vcruntime|msvcp|ucrtbase|api-ms-win-crt-')
+        if [[ -n "$bad" ]]; then
+            echo "$exe.exe:"
+            echo "$bad"
+            status=1
+        fi
+    done
+    return $status
 }
 
 step clippy cargo clippy -p adapter-player-mpv -p bin-client --target "$target" --all-targets --quiet --message-format short -- -D warnings

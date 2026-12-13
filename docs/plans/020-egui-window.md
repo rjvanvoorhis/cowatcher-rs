@@ -486,3 +486,31 @@ If a builder method is named differently in 0.37, use the 0.37 name
 - **The first release build is slow** (wgpu). Give builds long timeouts.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 130k
+  tokens, 34 tool uses, about 21 minutes.
+- **Verification (Opus):** read `window::control` and
+  `src/bin/cowatcher.rs` against the plan.
+  - Closing the window ends cleanly whether it was waiting for a start or
+    in a session: the shutdown future sees the closed channel, the session
+    leaves, and mpv is given time to quit.
+  - A failed start returns to the setup screen with the error.
+  - `main` logs errors before returning them.
+  - There is no `#[allow]` or `#[expect]` in the new code.
+  - `Cargo.lock` only adds packages (373). I compared name/version pairs:
+    nothing existing was removed or changed. The deleted lines are only
+    reflowed dependency lists.
+- **Deviations, accepted:**
+  - A single `CentralPanel` with sections instead of several panels.
+  - `CentralPanel::show` (`show_inside` is deprecated in 0.37).
+  - No `DroppedFile` import was needed.
+  - `UiHandle: Default`.
+  - Extra derives on the model types.
+- **Checks (re-run here):**
+  - `scripts/check.sh` passes 4/4, with 424 tests.
+  - `scripts/check-windows.sh` passes clippy, build and dlls, with both
+    `.exe`s checked.
+  - The implementer's smoke run: `cowatcher.exe` stays up, writes
+    `cowatcher.log`, and does not panic.
+- **Not checked:** using the window by hand (layout, the dialog, drag and
+  drop, Enter to send) against a real mpv and server.
