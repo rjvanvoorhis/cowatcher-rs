@@ -3,6 +3,7 @@
 
 use app::client::ports::{LocalClock, MediaPlayer, PlayerError, ServerEvent, SessionGateway};
 use app::client::session::{ClientInput, ClientSession, Notice, SessionError};
+use domain::chat::{ChatError, ChatMessage, ChatText};
 use domain::echo::PlayerEvent;
 use std::future::Future;
 use std::pin::pin;
@@ -26,6 +27,7 @@ pub async fn run<G, P, C>(
     session: &mut ClientSession<G, P, C>,
     server_events: &mut mpsc::Receiver<ServerEvent>,
     player_events: &mut mpsc::Receiver<PlayerEvent>,
+    chat_lines: &mut mpsc::Receiver<String>,
     tick: Duration,
     shutdown: impl Future<Output = ()>,
 ) -> Result<Ending, SessionError>
@@ -37,13 +39,27 @@ where
     let mut shutdown = pin!(shutdown);
     let mut ticks = interval(tick);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut chat_open = true;
     loop {
         let input = tokio::select! {
-            biased; // deterministic: shutdown first, then server, player, tick
+            biased; // deterministic: shutdown, server, player, chat, tick
             () = &mut shutdown => return Ok(Ending::Interrupted),
             // A channel that ends without `Disconnected` still means the connection is gone.
             event = server_events.recv() => ClientInput::Server(event.unwrap_or(ServerEvent::Disconnected)),
             event = player_events.recv() => event.map_or(ClientInput::PlayerExited, ClientInput::Player),
+            line = chat_lines.recv(), if chat_open => if let Some(line) = line {
+                match ChatText::parse(&line) {
+                    Ok(text) => ClientInput::Chat(text),
+                    Err(ChatError::EmptyText) => continue, // a bare Enter
+                    Err(e) => {
+                        tracing::warn!("not sent: {e}");
+                        continue;
+                    }
+                }
+            } else {
+                chat_open = false; // stdin closed: keep watching without chat
+                continue;
+            },
             _ = ticks.tick() => ClientInput::Tick,
         };
         match session.handle(input).await {
@@ -55,9 +71,15 @@ where
     }
 }
 
+/// Prints one chat message as `Name: text`.
+pub fn print_chat(message: &ChatMessage) {
+    println!("{}: {}", message.author_name, message.text.as_str());
+}
+
 fn report(notice: &Notice) {
     match notice {
         Notice::Rejected(rejection) => tracing::warn!("the server refused a request: {rejection}"),
+        Notice::Chat(message) => print_chat(message),
         Notice::MediaMismatch { active } => tracing::warn!(
             "the room switched to another file ({active}); your player is held paused"
         ),
@@ -113,6 +135,7 @@ mod tests {
                 film.clone(),
                 PlaybackState::paused(Millis(0), Millis(5_400_000)).unwrap(),
             )),
+            chat: vec![],
         })));
         let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
         let session = ClientSession::join(
@@ -139,10 +162,12 @@ mod tests {
         let (_server_tx, mut server_rx) = mpsc::channel(8);
         let (player_tx, mut player_rx) = mpsc::channel(8);
         drop(player_tx);
+        let (_chat_tx, mut chat_rx) = mpsc::channel(8);
         let ending = run(
             &mut session,
             &mut server_rx,
             &mut player_rx,
+            &mut chat_rx,
             HOUR,
             std::future::pending(),
         )
@@ -155,11 +180,13 @@ mod tests {
         let (mut session, _gateway, _clock) = joined().await;
         let (server_tx, mut server_rx) = mpsc::channel(8);
         let (_player_tx, mut player_rx) = mpsc::channel(8);
+        let (_chat_tx, mut chat_rx) = mpsc::channel(8);
         drop(server_tx);
         let ending = run(
             &mut session,
             &mut server_rx,
             &mut player_rx,
+            &mut chat_rx,
             HOUR,
             std::future::pending(),
         )
@@ -175,10 +202,12 @@ mod tests {
         let (mut session, _gateway, _clock) = joined().await;
         let (_server_tx, mut server_rx) = mpsc::channel(8);
         let (_player_tx, mut player_rx) = mpsc::channel(8);
+        let (_chat_tx, mut chat_rx) = mpsc::channel(8);
         let ending = run(
             &mut session,
             &mut server_rx,
             &mut player_rx,
+            &mut chat_rx,
             HOUR,
             std::future::ready(()),
         )
@@ -192,10 +221,12 @@ mod tests {
         clock.set(LocalInstant(11_000));
         let (_server_tx, mut server_rx) = mpsc::channel(8);
         let (_player_tx, mut player_rx) = mpsc::channel(8);
+        let (_chat_tx, mut chat_rx) = mpsc::channel(8);
         let ending = run(
             &mut session,
             &mut server_rx,
             &mut player_rx,
+            &mut chat_rx,
             Duration::from_millis(10),
             tokio::time::sleep(Duration::from_millis(200)),
         )
@@ -208,5 +239,54 @@ mod tests {
             .count();
         assert_eq!(pings, INITIAL_PINGS + 1);
         assert_eq!(calls.last(), Some(&GatewayCall::Ping(LocalInstant(11_000))));
+    }
+
+    #[tokio::test]
+    async fn typed_lines_are_sent_as_chat() {
+        let (mut session, gateway, _clock) = joined().await;
+        let (_server_tx, mut server_rx) = mpsc::channel(8);
+        let (_player_tx, mut player_rx) = mpsc::channel(8);
+        let (chat_tx, mut chat_rx) = mpsc::channel(8);
+        chat_tx.send("hi".to_owned()).await.unwrap();
+        chat_tx.send("   ".to_owned()).await.unwrap();
+        chat_tx.send("a".repeat(2001)).await.unwrap();
+        let ending = run(
+            &mut session,
+            &mut server_rx,
+            &mut player_rx,
+            &mut chat_rx,
+            HOUR,
+            tokio::time::sleep(Duration::from_millis(100)),
+        )
+        .await;
+        assert_eq!(ending, Ok(Ending::Interrupted));
+        let chats: Vec<_> = gateway
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, GatewayCall::Chat(_)))
+            .collect();
+        assert_eq!(
+            chats,
+            vec![GatewayCall::Chat(ChatText::parse("hi").unwrap())]
+        );
+    }
+
+    #[tokio::test]
+    async fn stdin_closing_keeps_the_session() {
+        let (mut session, _gateway, _clock) = joined().await;
+        let (_server_tx, mut server_rx) = mpsc::channel(8);
+        let (_player_tx, mut player_rx) = mpsc::channel(8);
+        let (chat_tx, mut chat_rx) = mpsc::channel(8);
+        drop(chat_tx);
+        let ending = run(
+            &mut session,
+            &mut server_rx,
+            &mut player_rx,
+            &mut chat_rx,
+            HOUR,
+            tokio::time::sleep(Duration::from_millis(50)),
+        )
+        .await;
+        assert_eq!(ending, Ok(Ending::Interrupted));
     }
 }

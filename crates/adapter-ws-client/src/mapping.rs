@@ -1,6 +1,7 @@
 //! Pure mapping between `protocol` DTOs and domain types.
 
 use app::client::ports::RejectReason;
+use domain::chat::{ChatError, ChatMessage, ChatSeq, ChatText};
 use domain::ids::{MemberId, RoomCode, RoomCodeError};
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::{DisplayName, Member, MemberError};
@@ -9,7 +10,8 @@ use domain::room::{ActiveMedia, Revision};
 use domain::time::{LocalInstant, Millis, ServerInstant};
 use domain::view::RoomViewParts;
 use protocol::{
-    ActiveMediaDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto, PlaybackDto, RoomSnapshot,
+    ActiveMediaDto, ChatMessageDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto, PlaybackDto,
+    RoomSnapshot,
 };
 
 /// A request on its way out, before it gets a request id.
@@ -25,6 +27,7 @@ pub(crate) enum Outgoing {
     },
     Intent(PlaybackIntent),
     SelectMedia(Option<MediaFingerprint>),
+    Chat(ChatText),
     Ping(LocalInstant),
 }
 
@@ -39,6 +42,8 @@ pub(crate) enum MappingError {
     Media(#[from] MediaError),
     #[error(transparent)]
     Playback(#[from] PlaybackError),
+    #[error(transparent)]
+    Chat(#[from] ChatError),
     #[error("active item {0} is not in the room's media")]
     UnknownActive(MediaFingerprint),
 }
@@ -72,6 +77,10 @@ pub(crate) fn client_message(request_id: u64, outgoing: Outgoing) -> ClientMessa
         Outgoing::SelectMedia(fingerprint) => ClientMessage::SelectMedia {
             request_id,
             fingerprint: fingerprint.map(|f| f.as_str().to_owned()),
+        },
+        Outgoing::Chat(text) => ClientMessage::SendChat {
+            request_id,
+            text: text.as_str().to_owned(),
         },
         Outgoing::Ping(LocalInstant(client_sent_ms)) => ClientMessage::TimePing {
             request_id,
@@ -137,7 +146,17 @@ fn media_item(dto: &MediaItemDto) -> Result<MediaItem, MappingError> {
     )?)
 }
 
-/// Maps a snapshot. The snapshot's chat is ignored (`RoomView` has none yet).
+pub(crate) fn chat_message(dto: &ChatMessageDto) -> Result<ChatMessage, MappingError> {
+    Ok(ChatMessage {
+        seq: ChatSeq(dto.seq),
+        author: MemberId(dto.author),
+        author_name: DisplayName::parse(&dto.author_name)?,
+        text: ChatText::parse(&dto.text)?,
+        sent_at: ServerInstant(dto.sent_at_server_ms),
+    })
+}
+
+/// Maps a snapshot, chat history included.
 pub(crate) fn view_parts(me: u64, room: &RoomSnapshot) -> Result<RoomViewParts, MappingError> {
     let media = room
         .media
@@ -154,6 +173,11 @@ pub(crate) fn view_parts(me: u64, room: &RoomSnapshot) -> Result<RoomViewParts, 
         .iter()
         .map(member)
         .collect::<Result<Vec<_>, _>>()?;
+    let chat = room
+        .chat
+        .iter()
+        .map(chat_message)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(RoomViewParts {
         code: RoomCode::parse(&room.code)?,
         me: MemberId(me),
@@ -162,6 +186,7 @@ pub(crate) fn view_parts(me: u64, room: &RoomSnapshot) -> Result<RoomViewParts, 
         members,
         media,
         active,
+        chat,
     })
 }
 
@@ -271,6 +296,13 @@ mod tests {
                 },
             ),
             (
+                Outgoing::Chat(ChatText::parse("hi").unwrap()),
+                ClientMessage::SendChat {
+                    request_id: 7,
+                    text: "hi".into(),
+                },
+            ),
+            (
                 Outgoing::Ping(LocalInstant(1_000)),
                 ClientMessage::TimePing {
                     request_id: 7,
@@ -340,8 +372,27 @@ mod tests {
                 PlaybackState::playing(Millis(1_000), ServerInstant(50_000), Millis(5_400_000))
                     .unwrap(),
             )),
+            chat: vec![ChatMessage {
+                seq: ChatSeq(1),
+                author: MemberId(1),
+                author_name: name("Ana"),
+                text: ChatText::parse("hi").unwrap(),
+                sent_at: ServerInstant(49_000),
+            }],
         };
         assert_eq!(view_parts(2, &room).unwrap(), expected);
+    }
+
+    #[test]
+    fn chat_message_with_blank_text_is_an_error() {
+        let dto = ChatMessageDto {
+            seq: 1,
+            author: 1,
+            author_name: "Ana".into(),
+            text: String::new(),
+            sent_at_server_ms: 0,
+        };
+        assert!(matches!(chat_message(&dto), Err(MappingError::Chat(_))));
     }
 
     #[test]

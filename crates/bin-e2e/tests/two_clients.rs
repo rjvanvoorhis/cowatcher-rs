@@ -9,16 +9,18 @@
 use adapter_ws_client::{ConnectError, WsGateway};
 use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
 use app::client::ports::{MediaPlayer, ServerEvent};
-use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest};
+use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest, Notice};
 use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::server::select_media::SelectMedia;
+use app::server::send_chat::SendChat;
 use app::server::server_time::ServerTime;
 use app::server::submit_intent::SubmitIntent;
 use app::testing::{
     FakePlayer, FixedFingerprinter, InMemoryRooms, ManualClock, ManualLocalClock, SequentialIds,
 };
+use domain::chat::{ChatMessage, ChatSeq, ChatText};
 use domain::drift::PlayerStatus;
 use domain::echo::PlayerCommand;
 use domain::ids::MemberId;
@@ -49,7 +51,8 @@ async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
-        submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events),
+        submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
+        send_chat: SendChat::new(rooms.clone(), clock.clone(), events),
         server_time: ServerTime::new(clock.clone()),
     };
     let app = router(handlers, Some(Passphrase::new(PASSPHRASE).unwrap()));
@@ -86,6 +89,14 @@ async fn pump(client: &mut Client, count: usize) -> Vec<ServerEvent> {
         handled.push(event);
     }
     handled
+}
+
+/// Waits for the next event (5 s timeout) without handling it.
+async fn next(client: &mut Client) -> ServerEvent {
+    timeout(WAIT, client.events.recv())
+        .await
+        .expect("timed out")
+        .expect("event channel closed")
 }
 
 fn film() -> MediaFingerprint {
@@ -266,6 +277,42 @@ async fn bo_pauses(server_clock: &ManualClock, ana: &mut Client, bo: &mut Client
     assert_eq!(bo.player.status().await, Ok(settled));
 }
 
+async fn bo_chats(ana: &mut Client, bo: &mut Client) {
+    let text = ChatText::parse("hi Ana").unwrap();
+    assert_eq!(
+        bo.session
+            .handle(ClientInput::Chat(text.clone()))
+            .await
+            .unwrap(),
+        None
+    );
+    let message = ChatMessage {
+        seq: ChatSeq(1),
+        author: MemberId(2),
+        author_name: name("Bo"),
+        text,
+        sent_at: ServerInstant(60_000),
+    };
+    assert_eq!(
+        pump(bo, 1).await,
+        vec![ServerEvent::Accepted {
+            revision: Revision(4)
+        }]
+    );
+    for client in [&mut *bo, &mut *ana] {
+        let event = next(client).await;
+        assert_eq!(event, ServerEvent::Chat(message.clone()));
+        let notice = client
+            .session
+            .handle(ClientInput::Server(event))
+            .await
+            .unwrap();
+        assert_eq!(notice, Some(Notice::Chat(message.clone())));
+        assert_eq!(client.session.view().chat(), std::slice::from_ref(&message));
+        assert_eq!(client.player.take_commands(), Vec::<PlayerCommand>::new());
+    }
+}
+
 async fn both_leave(ana: Client, mut bo: Client, rooms: &InMemoryRooms) {
     let Client {
         session,
@@ -300,6 +347,7 @@ async fn two_clients_stay_in_step() {
     let mut bo = guest_joins(addr, &mut ana).await;
     ana_plays(&mut ana, &mut bo).await;
     bo_pauses(&server_clock, &mut ana, &mut bo).await;
+    bo_chats(&mut ana, &mut bo).await;
     both_leave(ana, bo, &rooms).await;
 }
 

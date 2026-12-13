@@ -10,6 +10,7 @@ use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::server::select_media::SelectMedia;
+use app::server::send_chat::SendChat;
 use app::server::server_time::ServerTime;
 use app::server::submit_intent::SubmitIntent;
 use app::testing::InMemoryRooms;
@@ -62,7 +63,8 @@ async fn main() -> anyhow::Result<()> {
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
-        submit_intent: SubmitIntent::new(rooms, clock.clone(), events),
+        submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
+        send_chat: SendChat::new(rooms, clock.clone(), events),
         server_time: ServerTime::new(clock),
     };
 

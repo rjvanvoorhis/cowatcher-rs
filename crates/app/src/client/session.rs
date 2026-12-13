@@ -7,6 +7,7 @@ use super::ports::{
     FingerprintError, GatewayError, LocalClock, MediaFingerprinter, MediaPlayer, PlayerError,
     Rejection, ServerEvent, SessionGateway,
 };
+use domain::chat::{ChatMessage, ChatText};
 use domain::clock::{ClockOffset, TimeSample};
 use domain::drift::{Correction, correction};
 use domain::echo::{EchoFilter, Origin, PlayerEvent};
@@ -17,7 +18,7 @@ use domain::pending::PendingRequests;
 use domain::playback::PlaybackIntent;
 use domain::room::ActiveMedia;
 use domain::time::{LocalInstant, Millis, ServerInstant};
-use domain::view::{RoomUpdate, RoomView, ViewError};
+use domain::view::{Applied, RoomUpdate, RoomView, ViewError};
 use std::path::PathBuf;
 
 /// Pings sent when a session starts, so an offset is known within one round trip.
@@ -40,6 +41,8 @@ pub enum ClientInput {
     Request(PlaybackIntent),
     /// The user (the host) picked the active item from the UI.
     SelectMedia(Option<MediaFingerprint>),
+    /// The user typed a chat message.
+    Chat(ChatText),
     /// The caller's periodic timer (about once a second; the session doesn't care exactly).
     Tick,
 }
@@ -51,6 +54,8 @@ pub enum Notice {
     Rejected(Rejection),
     /// The room switched to an item that isn't the local file; the player is held paused.
     MediaMismatch { active: MediaFingerprint },
+    /// A chat message arrived (this client's own come back this way too).
+    Chat(ChatMessage),
 }
 
 /// Why a session failed or ended.
@@ -130,6 +135,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///     members: vec![ana.clone()],
     ///     media: vec![item.clone()],
     ///     active: None,
+    ///     chat: vec![],
     /// })));
     /// let session = ClientSession::create(
     ///     gateway.clone(),
@@ -239,6 +245,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///     ],
     ///     media: vec![item],
     ///     active: Some(ActiveMedia::new(film.clone(), PlaybackState::paused(Millis(0), Millis(5_400_000))?)),
+    ///     chat: vec![],
     /// })));
     /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
     /// let session = ClientSession::join(
@@ -349,6 +356,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///     ],
     ///     media: vec![item],
     ///     active: Some(ActiveMedia::new(film.clone(), PlaybackState::paused(Millis(0), Millis(5_400_000))?)),
+    ///     chat: vec![],
     /// }));
     /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
     /// let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
@@ -417,6 +425,17 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
             ClientInput::SelectMedia(fingerprint) => {
                 self.gateway.select_media(fingerprint).await?;
                 self.pending.sent();
+                None
+            }
+            ClientInput::Server(ServerEvent::Chat(message)) => {
+                match self.view.receive_chat(message.clone()) {
+                    Applied::Applied => Some(Notice::Chat(message)),
+                    Applied::Stale => None,
+                }
+            }
+            ClientInput::Chat(text) => {
+                self.gateway.send_chat(text).await?;
+                self.pending.sent(); // its accepted/error is counted like any reply
                 None
             }
             ClientInput::Tick => {

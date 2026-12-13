@@ -1,5 +1,6 @@
 //! Port traits the client-side session depends on.
 
+use domain::chat::{ChatMessage, ChatText};
 use domain::drift::PlayerStatus;
 use domain::echo::PlayerCommand;
 use domain::ids::RoomCode;
@@ -80,6 +81,8 @@ pub enum ServerEvent {
         sent: LocalInstant,
         server: ServerInstant,
     },
+    /// A chat message broadcast (any member's, this client's own included).
+    Chat(ChatMessage),
     /// The connection closed.
     Disconnected,
 }
@@ -113,6 +116,10 @@ pub trait SessionGateway {
         &self,
         fingerprint: Option<MediaFingerprint>,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send;
+
+    /// Queues a chat message. Its reply is `Accepted` (with the unchanged
+    /// room revision) or `Rejected`, like any request.
+    fn send_chat(&self, text: ChatText) -> impl Future<Output = Result<(), GatewayError>> + Send;
 
     /// Queues a time ping stamped `sent`.
     fn ping(&self, sent: LocalInstant) -> impl Future<Output = Result<(), GatewayError>> + Send;
@@ -148,6 +155,9 @@ impl<P: SessionGateway + Sync> SessionGateway for &P {
     ) -> impl Future<Output = Result<(), GatewayError>> + Send {
         (**self).select_media(fingerprint)
     }
+    fn send_chat(&self, text: ChatText) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        (**self).send_chat(text)
+    }
     fn ping(&self, sent: LocalInstant) -> impl Future<Output = Result<(), GatewayError>> + Send {
         (**self).ping(sent)
     }
@@ -182,6 +192,9 @@ impl<P: SessionGateway + Send + Sync> SessionGateway for Arc<P> {
         fingerprint: Option<MediaFingerprint>,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send {
         (**self).select_media(fingerprint)
+    }
+    fn send_chat(&self, text: ChatText) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        (**self).send_chat(text)
     }
     fn ping(&self, sent: LocalInstant) -> impl Future<Output = Result<(), GatewayError>> + Send {
         (**self).ping(sent)

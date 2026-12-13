@@ -11,14 +11,15 @@ use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
 use app::server::select_media::SelectMedia;
+use app::server::send_chat::SendChat;
 use app::server::server_time::ServerTime;
 use app::server::submit_intent::SubmitIntent;
 use app::testing::{InMemoryRooms, ManualClock, SequentialIds};
 use domain::time::{Millis, ServerInstant};
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    ActiveMediaDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto, PROTOCOL_VERSION,
-    PlaybackDto, RoomSnapshot, ServerMessage,
+    ActiveMediaDto, ChatMessageDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto,
+    PROTOCOL_VERSION, PlaybackDto, RoomSnapshot, ServerMessage,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -57,7 +58,8 @@ async fn start_with(
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
-        submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events),
+        submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
+        send_chat: SendChat::new(rooms.clone(), clock.clone(), events),
         server_time: ServerTime::new(clock.clone()),
     };
     let app = router(handlers, passphrase);
@@ -808,4 +810,86 @@ async fn time_ping_in_room_follows_clock() {
     // A ping is never broadcast: bo's next message is its own reply.
     send(&mut bo, &ping(10, 2_000)).await;
     assert_eq!(recv(&mut bo).await, pong(10, 2_000, 50_120));
+}
+
+fn chat(request_id: u64, text: &str) -> ClientMessage {
+    ClientMessage::SendChat {
+        request_id,
+        text: text.into(),
+    }
+}
+
+fn posted_dto(seq: u64, author: u64, name: &str, text: &str, at: u64) -> ChatMessageDto {
+    ChatMessageDto {
+        seq,
+        author,
+        author_name: name.into(),
+        text: text.into(),
+        sent_at_server_ms: at,
+    }
+}
+
+fn posted(seq: u64, author: u64, name: &str, text: &str, at: u64) -> ServerMessage {
+    ServerMessage::ChatPosted {
+        message: posted_dto(seq, author, name, text, at),
+    }
+}
+
+#[tokio::test]
+async fn chat_is_accepted_then_broadcast_to_everyone() {
+    let (addr, _rooms, clock) = start_with_clock().await;
+    let (mut ana, mut bo) = room_with_item(addr).await;
+    clock.set(ServerInstant(51_000));
+    send(&mut bo, &chat(5, "  hi Ana ")).await;
+    assert_eq!(recv(&mut bo).await, accepted(5, 1));
+    assert_eq!(recv(&mut bo).await, posted(1, 2, "Bo", "hi Ana", 51_000));
+    assert_eq!(recv(&mut ana).await, posted(1, 2, "Bo", "hi Ana", 51_000));
+
+    send(&mut ana, &chat(6, "hello")).await;
+    assert_eq!(recv(&mut ana).await, accepted(6, 1));
+    assert_eq!(recv(&mut ana).await, posted(2, 1, "Ana", "hello", 51_000));
+    assert_eq!(recv(&mut bo).await, posted(2, 1, "Ana", "hello", 51_000));
+}
+
+#[tokio::test]
+async fn chat_is_in_a_later_snapshot() {
+    let (addr, _rooms) = start().await;
+    let (mut ana, mut bo) = room_with_item(addr).await;
+    send(&mut bo, &chat(5, "hi")).await;
+    recv(&mut bo).await;
+    recv(&mut bo).await;
+    recv(&mut ana).await;
+
+    let (_cy, reply) = joiner(addr, "Cy").await;
+    let ServerMessage::RoomJoined { room, .. } = reply else {
+        panic!("expected RoomJoined, got {reply:?}");
+    };
+    assert_eq!(room.chat, vec![posted_dto(1, 2, "Bo", "hi", 50_000)]);
+}
+
+#[tokio::test]
+async fn invalid_chat_is_refused_without_broadcast() {
+    let (addr, _rooms) = start().await;
+    let (mut ana, mut bo) = room_with_item(addr).await;
+    send(&mut bo, &chat(5, " \n ")).await;
+    expect_error(recv(&mut bo).await, Some(5), &ErrorCode::InvalidRequest);
+    send(&mut bo, &chat(6, &"a".repeat(2001))).await;
+    expect_error(recv(&mut bo).await, Some(6), &ErrorCode::InvalidRequest);
+
+    send(&mut ana, &chat(7, "ok")).await;
+    // Bo's next message is Ana's chat: nothing went out for the invalid ones,
+    // and seq 1 was not used up.
+    assert_eq!(recv(&mut bo).await, posted(1, 1, "Ana", "ok", 50_000));
+}
+
+#[tokio::test]
+async fn chat_requires_hello_and_a_room() {
+    let (addr, _rooms) = start().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &chat(1, "x")).await;
+    expect_error(recv(&mut client).await, Some(1), &ErrorCode::HelloRequired);
+
+    let mut client = ready(addr).await;
+    send(&mut client, &chat(2, "x")).await;
+    expect_error(recv(&mut client).await, Some(2), &ErrorCode::NotInRoom);
 }

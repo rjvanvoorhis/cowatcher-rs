@@ -131,6 +131,9 @@ impl Wire {
                 host: MemberId(host),
                 revision: Revision(revision),
             }),
+            ServerMessage::ChatPosted { message } => {
+                ServerEvent::Chat(mapping::chat_message(&message)?)
+            }
             ServerMessage::PlaybackChanged { revision, active } => {
                 ServerEvent::Update(RoomUpdate::PlaybackChanged {
                     active: active

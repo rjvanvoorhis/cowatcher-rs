@@ -9,6 +9,7 @@ mod mapping;
 
 use app::client::ports::{GatewayError, ServerEvent, SessionGateway};
 use connection::{Command, Waiter};
+use domain::chat::ChatText;
 use domain::ids::RoomCode;
 use domain::media::{MediaFingerprint, MediaItem};
 use domain::member::DisplayName;
@@ -191,6 +192,10 @@ impl SessionGateway for WsGateway {
         fingerprint: Option<MediaFingerprint>,
     ) -> Result<(), GatewayError> {
         self.request(Outgoing::SelectMedia(fingerprint), None).await
+    }
+
+    async fn send_chat(&self, text: ChatText) -> Result<(), GatewayError> {
+        self.request(Outgoing::Chat(text), None).await
     }
 
     async fn ping(&self, sent: LocalInstant) -> Result<(), GatewayError> {

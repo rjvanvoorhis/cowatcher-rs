@@ -1,6 +1,7 @@
 //! Conversions between `protocol` DTOs and domain types.
 
 use app::server::ports::RoomEvent;
+use domain::chat::ChatMessage;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::Member;
 use domain::playback::Phase;
@@ -54,6 +55,19 @@ pub fn event_message(event: &RoomEvent) -> ServerMessage {
             revision: revision.0,
             active: active.as_ref().map(active_to_dto),
         },
+        RoomEvent::ChatPosted { message } => ServerMessage::ChatPosted {
+            message: chat_to_dto(message),
+        },
+    }
+}
+
+fn chat_to_dto(m: &ChatMessage) -> ChatMessageDto {
+    ChatMessageDto {
+        seq: m.seq.0,
+        author: m.author.0,
+        author_name: m.author_name.to_string(),
+        text: m.text.as_str().to_owned(),
+        sent_at_server_ms: m.sent_at.0,
     }
 }
 
@@ -78,16 +92,6 @@ pub fn snapshot(room: &Room) -> RoomSnapshot {
         members: room.members().iter().map(member_to_dto).collect(),
         media: room.media().iter().map(media_to_dto).collect(),
         active: room.active().map(active_to_dto),
-        chat: room
-            .chat()
-            .messages()
-            .map(|m| ChatMessageDto {
-                seq: m.seq.0,
-                author: m.author.0,
-                author_name: m.author_name.to_string(),
-                text: m.text.as_str().to_owned(),
-                sent_at_server_ms: m.sent_at.0,
-            })
-            .collect(),
+        chat: room.chat().messages().map(chat_to_dto).collect(),
     }
 }

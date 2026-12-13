@@ -1,5 +1,6 @@
 //! Port traits the server-side use cases depend on.
 
+use domain::chat::ChatMessage;
 use domain::ids::{MemberId, RoomCode};
 use domain::member::Member;
 use domain::room::{ActiveMedia, Revision, Room};
@@ -137,6 +138,8 @@ pub enum RoomEvent {
         active: Option<ActiveMedia>,
         revision: Revision,
     },
+    /// A member posted a chat message (no revision: chat doesn't bump it).
+    ChatPosted { message: ChatMessage },
 }
 
 /// Delivers room events to the room's members.

@@ -8,6 +8,7 @@
 
 use adapter_ws_client::{ConnectError, WsGateway};
 use app::client::ports::{GatewayError, RejectReason, Rejection, ServerEvent, SessionGateway};
+use domain::chat::{ChatMessage, ChatSeq, ChatText};
 use domain::ids::{MemberId, RoomCode};
 use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::{DisplayName, Member};
@@ -17,8 +18,8 @@ use domain::time::{LocalInstant, Millis, ServerInstant};
 use domain::view::{RoomUpdate, RoomViewParts};
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    ActiveMediaDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto, PlaybackDto, RoomSnapshot,
-    ServerMessage,
+    ActiveMediaDto, ChatMessageDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto, PlaybackDto,
+    RoomSnapshot, ServerMessage,
 };
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -291,6 +292,7 @@ async fn create_room_returns_the_snapshot() {
             }],
             media: vec![film()],
             active: None,
+            chat: vec![],
         }
     );
     assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
@@ -484,12 +486,22 @@ async fn violations_disconnect() {
     let welcome = ServerMessage::Welcome {
         protocol_version: 1,
     };
-    for case in 0..3 {
+    let bad_chat = ServerMessage::ChatPosted {
+        message: ChatMessageDto {
+            seq: 1,
+            author: 1,
+            author_name: "Ana".into(),
+            text: String::new(),
+            sent_at_server_ms: 50_000,
+        },
+    };
+    for case in 0..4 {
         let (_gateway, mut events, mut server) = joined(2).await;
         match case {
             0 => send_text(&mut server, "{nope").await,
             1 => send(&mut server, &playback_other).await,
-            _ => send(&mut server, &welcome).await,
+            2 => send(&mut server, &welcome).await,
+            _ => send(&mut server, &bad_chat).await,
         }
         assert_eq!(
             next_event(&mut events).await,
@@ -497,6 +509,45 @@ async fn violations_disconnect() {
             "case {case}"
         );
     }
+}
+
+#[tokio::test]
+async fn chat_goes_out_and_comes_back() {
+    let (gateway, mut events, mut server) = joined(2).await;
+    gateway
+        .send_chat(ChatText::parse("hi").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::SendChat {
+            request_id: 2,
+            text: "hi".into()
+        }
+    );
+    send(
+        &mut server,
+        &ServerMessage::ChatPosted {
+            message: ChatMessageDto {
+                seq: 1,
+                author: 1,
+                author_name: "Ana".into(),
+                text: "hi".into(),
+                sent_at_server_ms: 50_000,
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Chat(ChatMessage {
+            seq: ChatSeq(1),
+            author: MemberId(1),
+            author_name: name("Ana"),
+            text: ChatText::parse("hi").unwrap(),
+            sent_at: ServerInstant(50_000),
+        }))
+    );
 }
 
 #[tokio::test]

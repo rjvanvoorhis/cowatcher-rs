@@ -50,6 +50,11 @@ pub enum ClientMessage {
         request_id: u64,
         client_sent_ms: u64,
     },
+    /// A chat message; the server trims and checks it.
+    SendChat {
+        request_id: u64,
+        text: String,
+    },
 }
 
 /// Messages the server sends.
@@ -85,6 +90,10 @@ pub enum ServerMessage {
     PlaybackChanged {
         revision: u64,
         active: Option<ActiveMediaDto>,
+    },
+    /// A chat message, broadcast to every member (the sender included).
+    ChatPosted {
+        message: ChatMessageDto,
     },
     TimePong {
         request_id: u64,
@@ -432,6 +441,33 @@ mod tests {
                 server_ms: 50_120,
             },
             r#"{"type":"time_pong","request_id":9,"client_sent_ms":1000,"server_ms":50120}"#,
+        );
+    }
+
+    #[test]
+    fn send_chat() {
+        assert_wire(
+            &ClientMessage::SendChat {
+                request_id: 10,
+                text: "hi\nthere".into(),
+            },
+            r#"{"type":"send_chat","request_id":10,"text":"hi\nthere"}"#,
+        );
+    }
+
+    #[test]
+    fn chat_posted() {
+        assert_wire(
+            &ServerMessage::ChatPosted {
+                message: ChatMessageDto {
+                    seq: 1,
+                    author: 1,
+                    author_name: "Ana".into(),
+                    text: "hi".into(),
+                    sent_at_server_ms: 49_000,
+                },
+            },
+            r#"{"type":"chat_posted","message":{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}}"#,
         );
     }
 

@@ -1,6 +1,6 @@
 //! `cowatcher-client`: watch a file with others. Creates a room (and
 //! prints its code), or joins one with `--join CODE`. Playback is
-//! controlled in the mpv window.
+//! controlled in the mpv window; chat is typed here.
 
 mod clock;
 mod event_loop;
@@ -97,6 +97,26 @@ fn title_for(file: &Path) -> anyhow::Result<MediaTitle> {
     MediaTitle::parse(&cut).context("cannot make a title from the file name")
 }
 
+/// How many typed lines may wait for the loop.
+const CHAT_BUFFER: usize = 16;
+
+/// Lines typed on stdin, read on a dedicated thread: tokio's stdin can't
+/// cancel a pending read, which would hold up shutdown until Enter. The
+/// thread is never joined; the process exits around it. The channel ends
+/// at EOF or on a read error (invalid UTF-8).
+fn stdin_lines() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel(CHAT_BUFFER);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 /// How often the loop ticks (pings and drift correction); the session wants about 1 s.
 const TICK: Duration = Duration::from_secs(1);
 /// Longer than the mpv adapter's 2 s quit timeout, so mpv is reaped and its socket removed.
@@ -184,13 +204,24 @@ where
         .map(|member| member.name.to_string())
         .collect();
     tracing::info!("in the room with: {}", names.join(", "));
+    for message in session.view().chat() {
+        event_loop::print_chat(message);
+    }
     tracing::info!(
-        "control playback in the mpv window (space: play/pause, arrows: seek); Ctrl-C or closing the window leaves"
+        "control playback in the mpv window (space: play/pause, arrows: seek); type a line and press Enter to chat; Ctrl-C or closing the window leaves"
     );
 
-    let outcome = event_loop::run(&mut session, server_events, player_events, TICK, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    let mut chat_lines = stdin_lines();
+    let outcome = event_loop::run(
+        &mut session,
+        server_events,
+        player_events,
+        &mut chat_lines,
+        TICK,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
     .await;
     session.leave().await;
 

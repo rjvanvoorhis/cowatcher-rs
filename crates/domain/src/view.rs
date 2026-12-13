@@ -5,6 +5,7 @@
 //! broadcast as exactly one event, so an update at `revision + 1` applies, one
 //! at or below `revision` is stale, and one further ahead is a gap.
 
+use crate::chat::{CHAT_HISTORY_CAPACITY, ChatMessage};
 use crate::ids::{MemberId, RoomCode};
 use crate::media::{MediaFingerprint, MediaItem};
 use crate::member::Member;
@@ -28,6 +29,8 @@ pub struct RoomViewParts {
     pub media: Vec<MediaItem>,
     /// The active item, if any.
     pub active: Option<ActiveMedia>,
+    /// Chat messages, oldest first.
+    pub chat: Vec<ChatMessage>,
 }
 
 /// A change the server broadcast, carrying the revision it produced.
@@ -71,7 +74,7 @@ impl RoomUpdate {
 /// What [`RoomView::apply`] did with an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
-    /// The update was the next revision and changed the view.
+    /// The update changed the view.
     Applied,
     /// The update was not newer than the view; nothing changed.
     Stale,
@@ -119,6 +122,7 @@ pub enum ViewError {
 ///     members: vec![ana],
 ///     media: vec![],
 ///     active: None,
+///     chat: vec![],
 /// })?;
 /// assert!(view.is_host());
 ///
@@ -139,6 +143,13 @@ pub struct RoomView {
     members: Vec<Member>,
     media: Vec<MediaItem>,
     active: Option<ActiveMedia>,
+    chat: Vec<ChatMessage>,
+}
+
+/// Keeps only the newest `CHAT_HISTORY_CAPACITY` messages.
+fn trim_chat(chat: &mut Vec<ChatMessage>) {
+    let excess = chat.len().saturating_sub(CHAT_HISTORY_CAPACITY.get());
+    chat.drain(..excess);
 }
 
 fn check_active(media: &[MediaItem], active: Option<&ActiveMedia>) -> Result<(), ViewError> {
@@ -173,6 +184,7 @@ impl RoomView {
     ///     members: vec![ana],
     ///     media: vec![],
     ///     active: None,
+    ///     chat: vec![],
     /// });
     /// assert_eq!(result, Err(ViewError::NotAMember(MemberId(9))));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -186,6 +198,8 @@ impl RoomView {
             return Err(ViewError::NotAMember(parts.host));
         }
         check_active(&parts.media, parts.active.as_ref())?;
+        let mut chat = parts.chat;
+        trim_chat(&mut chat);
         Ok(RoomView {
             code: parts.code,
             me: parts.me,
@@ -194,6 +208,7 @@ impl RoomView {
             members: parts.members,
             media: parts.media,
             active: parts.active,
+            chat,
         })
     }
 
@@ -224,6 +239,7 @@ impl RoomView {
     ///     members: vec![ana],
     ///     media: vec![],
     ///     active: None,
+    ///     chat: vec![],
     /// })?;
     /// let before = view.clone();
     ///
@@ -272,6 +288,60 @@ impl RoomView {
         }
         self.revision = revision;
         Ok(Applied::Applied)
+    }
+
+    /// Adds a chat message the server broadcast. Chat has no revision: a
+    /// message whose seq is not after the last kept one is `Stale` (unchanged).
+    /// Keeps the newest `CHAT_HISTORY_CAPACITY` messages. Never touches the
+    /// revision.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::chat::{ChatMessage, ChatSeq, ChatText};
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::room::Revision;
+    /// use domain::time::ServerInstant;
+    /// use domain::view::{Applied, RoomView, RoomViewParts};
+    ///
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let mut view = RoomView::new(RoomViewParts {
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(1),
+    ///     host: MemberId(1),
+    ///     revision: Revision(3),
+    ///     members: vec![ana],
+    ///     media: vec![],
+    ///     active: None,
+    ///     chat: vec![],
+    /// })?;
+    /// let message = ChatMessage {
+    ///     seq: ChatSeq(1),
+    ///     author: MemberId(1),
+    ///     author_name: DisplayName::parse("Ana")?,
+    ///     text: ChatText::parse("hi")?,
+    ///     sent_at: ServerInstant(1_000),
+    /// };
+    /// assert_eq!(view.receive_chat(message.clone()), Applied::Applied);
+    /// assert_eq!(view.receive_chat(message), Applied::Stale);
+    /// assert_eq!(view.chat().len(), 1);
+    /// assert_eq!(view.revision(), Revision(3));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn receive_chat(&mut self, message: ChatMessage) -> Applied {
+        if self.chat.last().is_some_and(|last| message.seq <= last.seq) {
+            return Applied::Stale;
+        }
+        self.chat.push(message);
+        trim_chat(&mut self.chat);
+        Applied::Applied
+    }
+
+    /// Chat messages, oldest first.
+    #[must_use]
+    pub fn chat(&self) -> &[ChatMessage] {
+        &self.chat
     }
 
     fn is_member(&self, id: MemberId) -> bool {
@@ -330,10 +400,11 @@ impl RoomView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{ChatSeq, ChatText};
     use crate::media::MediaTitle;
     use crate::member::DisplayName;
     use crate::playback::PlaybackState;
-    use crate::time::Millis;
+    use crate::time::{Millis, ServerInstant};
 
     fn member(id: u64, name: &str) -> Member {
         Member {
@@ -367,7 +438,31 @@ mod tests {
             members: vec![member(1, "Ana"), member(2, "Bo")],
             media: vec![item("fp1")],
             active: None,
+            chat: vec![],
         }
+    }
+
+    fn chat_message(seq: u64) -> ChatMessage {
+        ChatMessage {
+            seq: ChatSeq(seq),
+            author: MemberId(1),
+            author_name: DisplayName::parse("Ana").unwrap(),
+            text: ChatText::parse("x").unwrap(),
+            sent_at: ServerInstant(0),
+        }
+    }
+
+    #[test]
+    fn chat_is_capped() {
+        let mut p = parts();
+        p.chat = (1..=501).map(chat_message).collect();
+        let mut view = RoomView::new(p).unwrap();
+        assert_eq!(view.chat().len(), 500);
+        assert_eq!(view.chat()[0].seq, ChatSeq(2));
+        assert_eq!(view.receive_chat(chat_message(502)), Applied::Applied);
+        assert_eq!(view.chat().len(), 500);
+        assert_eq!(view.chat()[0].seq, ChatSeq(3));
+        assert_eq!(view.chat()[499].seq, ChatSeq(502));
     }
 
     #[test]

@@ -5,8 +5,8 @@ Status key: **[done]** implemented, **[next]** planned for the first pass,
 (plan 005), its `app` layer (plan 006: ports, `ClientSession`, fakes), and
 its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
 its mpv player adapter on Linux (plan 008), a command-line client (plan 009),
-and its media fingerprint adapter (plan 010) exist, and the server can
-require a passphrase (plan 011); the
+and its media fingerprint adapter (plan 010) exist, the server can
+require a passphrase (plan 011), and members can chat (plan 012); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -32,9 +32,9 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–011 are done: the full server side, the client's pure sync
+Plans 001–012 are done: the full server side, the client's pure sync
 logic, the client `app` layer, the client WebSocket, mpv, and fingerprint
-adapters, a command-line client, and a server passphrase. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+adapters, a command-line client, a server passphrase, and chat. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
@@ -52,7 +52,9 @@ adapters, a command-line client, and a server passphrase. Next, in order (each a
    sync over the NZ link before any GUI. Playback is controlled in the mpv
    window. Two-window sync with a display is still to be checked by hand.
 5. **`adapter-fingerprint`** [done] (plan 010), **a server passphrase**
-   [done] (plan 011), **and chat.**
+   [done] (plan 011), **and chat** [done] (plan 012; in the terminal for
+   now). Chat drawn over the video with mpv's `show-text` is a small
+   follow-up (a `MediaPlayer` port method).
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
 
@@ -63,13 +65,13 @@ adapters, a command-line client, and a server passphrase. Next, in order (each a
 | Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [done] |
 | Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done) |
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
-| Server | Chat | `SendChat` [next] |
+| Server | Chat | `SendChat` [done] (any member; broadcast to every member, the sender included) |
 | Server | Timing | `ServerTime` [done] (answer a time-sync ping with the server clock) |
 | Client | Session | `CreateRoom` [done], `JoinRoom` [done], `LeaveRoom` [done] (`ClientSession::create`/`join`/`leave`, through the `SessionGateway` port) |
 | Client | Media | `VerifyMedia` [done] (the loaded file's fingerprint must be the active item's, or the player is held paused) |
 | Client | Playback | `RequestPlay`/`RequestPause`/`RequestSeek` [done] (user intent -> server), `ApplyRoomState` [done] (server state -> local player), `HandlePlayerEvent` [done] (local player event -> intent, unless it is an echo), `CorrectDrift` [done] (after every input but player events) |
 | Client | Timing | `EstimateClockOffset` [done] |
-| Client | Chat | `SendChat` [next]; incoming chat is applied to client state for the UI |
+| Client | Chat | `ClientInput::Chat` [done] (sent like any request); incoming chat goes into the `RoomView` and comes back as `Notice::Chat` |
 
 Use cases don't know who invoked them. The server's WebSocket adapter drives
 server use cases. On the client, the client use cases are methods of one
@@ -181,7 +183,10 @@ classifying anything.
 be listed) and advanced by `RoomUpdate`s. The next revision applies; an
 older or equal one is `Stale`; a skipped one is `Gap`, and the caller must
 resync. It validates before changing anything. `ActiveMedia::new` exists so
-clients can build one.
+clients can build one. It also keeps the chat (`RoomViewParts.chat`,
+`receive_chat`, `chat()`): chat has no revision, so it is ordered by
+`ChatSeq` (one not after the last kept is `Stale`, gaps are tolerated) and
+capped at `CHAT_HISTORY_CAPACITY`.
 
 ## Sync semantics
 
@@ -230,7 +235,8 @@ Server (`app::server::ports`):
   closure (see Decisions). `Subscriber` is an associated type opaque to
   `app`; the WebSocket adapter's `Broadcaster` uses a bounded
   `mpsc::Sender<ServerMessage>`. `RoomEvent` is `MemberJoined { member,
-  revision } | MemberLeft { member, host, revision }`.
+  revision } | MemberLeft { member, host, revision } | PlaybackChanged {
+  active, revision } | ChatPosted { message }` (chat carries no revision).
 - `ServerClock` [done]: sync `now() -> ServerInstant`, read inside `update`
   closures. Fake: `app::testing::ManualClock`; production: `MonotonicClock`
   in `bin-server` (ms since process start).
@@ -242,15 +248,15 @@ Client (`app::client::ports`) [done], with the same async/forwarding style:
 - `LocalClock`: sync `now() -> LocalInstant`, monotonic. Fake:
   `app::testing::ManualLocalClock`.
 - `SessionGateway`: `create_room`/`join_room` await the reply and return
-  `RoomViewParts`. `send_intent`, `select_media`, and `ping(sent)` return
-  once queued; their replies arrive later as `ServerEvent`s (`Update`,
-  `Accepted { revision }`, `Rejected(Rejection)`, `Pong { sent, server }`,
-  `Disconnected`), all through one channel in wire order. `leave` closes
+  `RoomViewParts`. `send_intent`, `select_media`, `send_chat(text)`, and
+  `ping(sent)` return once queued; their replies arrive later as
+  `ServerEvent`s (`Update`, `Accepted { revision }`, `Rejected(Rejection)`,
+  `Pong { sent, server }`, `Chat(ChatMessage)`, `Disconnected`), all
+  through one channel in wire order. `leave` closes
   the connection. `GatewayError` is `Rejected | Disconnected`, and
   `RejectReason` maps protocol codes: `room_not_found`, `room_full`,
   `not_host`, `no_active_media`, and `invalid_request` to their own
-  variants; anything else to `Internal`. Fake: `FakeGateway`. Chat isn't
-  on it yet.
+  variants; anything else to `Internal`. Fake: `FakeGateway`.
 - `MediaPlayer`: `load(path)` opens the file paused at the start and
   returns its duration; `status() -> PlayerStatus`; `command(PlayerCommand)`.
   Its `PlayerEvent`s reach the session as inputs, never through a
@@ -267,8 +273,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | Crate | Side | Status |
 |---|---|---|
 | `domain` | both | [done] (rooms, members, media, chat, playback, clock offset, client drift, echo, and room view) |
-| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`, `ServerTime`; client: ports and `ClientSession` |
-| `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
+| `protocol` | both | [done] v1: hello, create and join room, membership events, media selection, playback intents, and chat |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] on Linux (Unix socket); Windows named pipe [next] |
@@ -293,26 +299,29 @@ in-process cache). A persistent store would be its own adapter.
   `select_media { request_id, fingerprint | null }` (host only),
   `time_ping { request_id, client_sent_ms }` (any time after `hello`),
   `play { request_id }`, `pause { request_id }`, `seek { request_id,
-  position_ms }`.
+  position_ms }`, `send_chat { request_id, text }`.
 - **Server to client:** `welcome { protocol_version }`, `room_created {
   request_id, member_id, room }` (a full `RoomSnapshot`: code, host, revision,
   members, media, active with playback, chat), `room_joined { request_id,
   member_id, room }`, `time_pong { request_id, client_sent_ms, server_ms }`,
   `accepted { request_id, revision }` (for media
-  selection and intents, including no-ops), and `error { request_id, code,
+  selection, intents including no-ops, and chat, whose revision is the
+  room's unchanged current one), and `error { request_id, code,
   message }`.
 - **Broadcasts** (no `request_id`): `member_joined { revision, member }` and
   `member_left { revision, member_id, host }`, sent to every other member.
   A member receives exactly the events after the snapshot it was sent, never
   its own join or leave. `playback_changed { revision, active }` goes to
   every member, including the requester, after its `accepted`; a no-op
-  sends none.
+  sends none. `chat_posted { message: { seq, author, author_name, text,
+  sent_at_server_ms } }` likewise goes to every member, the sender
+  included, after its `accepted`; it has no revision.
 - **Error codes:** `unsupported_version`, `wrong_passphrase`, `hello_required`,
   `malformed_message`, `invalid_request`, `already_in_room`,
   `room_not_found`, `room_full`, `not_in_room`, `not_host`,
   `no_active_media`, `internal`. A join code that doesn't parse, an unknown
-  fingerprint, a seek past the end, and play at the end are
-  `invalid_request`.
+  fingerprint, a seek past the end, play at the end, and blank or too-long
+  chat text are `invalid_request`.
 
 Per connection, the server waits for `hello`, then is ready, then in a room.
 - The wrong version gets `unsupported_version` and the connection is closed.
@@ -635,6 +644,30 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   passphrase can be read from the `.exe`, which is accepted for a zip sent
   only to the partner, and `--help` hides it. `ConnectError::WrongPassphrase`
   is its own variant so a future UI can ask again.
+
+- **Chat is a request like any other, with a broadcast to everyone**
+  (plan 012). `send_chat` gets `accepted` with the room's current
+  revision (chat never bumps it), then `chat_posted` goes to every member,
+  the sender included, so the sender shows its own message with the
+  server's seq and time. The change is additive, so the protocol stays
+  at v1, and no new error code was needed.
+- **A sent chat counts in `PendingRequests`** (plan 012). Replies are
+  matched by count, not id, so leaving chat out would let its `accepted`
+  settle someone else's request. The cost is that drift correction waits
+  about one round trip after a chat, which is harmless.
+- **The client's chat lives in `RoomView`, outside the revision chain**
+  (plan 012). `receive_chat` orders by `ChatSeq`: a message not after the
+  last kept one is `Stale`, and a skipped seq is tolerated (unlike a
+  revision `Gap`, it can't desync playback). The view keeps the last
+  `CHAT_HISTORY_CAPACITY` messages, like the server.
+- **The command-line client chats in the terminal** (user decision, plan
+  012). Each stdin line is one message (blank lines are skipped), and
+  messages print as `Name: text` on stdout, with the snapshot's history
+  printed on joining. stdin is read on a dedicated `std::thread` feeding
+  an mpsc channel, not with tokio's `Stdin`, whose pending read can't be
+  cancelled and would hold up shutdown until Enter. The thread is never
+  joined. A closed stdin only turns chat off, not the session. Chat over
+  the video (mpv `show-text`) is a follow-up.
 
 ## Open questions
 

@@ -5,6 +5,7 @@ use crate::client::ports::{
     FingerprintError, GatewayError, LocalClock, MediaFingerprinter, MediaPlayer, PlayerError,
     SessionGateway,
 };
+use domain::chat::ChatText;
 use domain::drift::PlayerStatus;
 use domain::echo::PlayerCommand;
 use domain::ids::RoomCode;
@@ -86,6 +87,7 @@ pub enum GatewayCall {
     },
     Intent(PlaybackIntent),
     SelectMedia(Option<MediaFingerprint>),
+    Chat(ChatText),
     Ping(LocalInstant),
     Leave,
 }
@@ -196,6 +198,10 @@ impl SessionGateway for FakeGateway {
         fingerprint: Option<MediaFingerprint>,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send {
         ready(self.record(GatewayCall::SelectMedia(fingerprint)))
+    }
+
+    fn send_chat(&self, text: ChatText) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        ready(self.record(GatewayCall::Chat(text)))
     }
 
     fn ping(&self, sent: LocalInstant) -> impl Future<Output = Result<(), GatewayError>> + Send {

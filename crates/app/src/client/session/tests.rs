@@ -3,6 +3,7 @@
 use super::*;
 use crate::client::ports::{RejectReason, ServerEvent};
 use crate::testing::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
+use domain::chat::{ChatMessage, ChatSeq, ChatText};
 use domain::drift::PlayerStatus;
 use domain::echo::PlayerCommand;
 use domain::ids::MemberId;
@@ -58,6 +59,7 @@ fn parts() -> Result<RoomViewParts, Box<dyn std::error::Error>> {
             fp("film")?,
             PlaybackState::paused(Millis(0), Millis(FILM_MS))?,
         )),
+        chat: vec![],
     })
 }
 
@@ -461,5 +463,47 @@ async fn s_leave_closes_the_connection() -> TestResult {
     let gateway = fx.gateway.clone();
     fx.session.leave().await;
     assert_eq!(gateway.calls().last(), Some(&GatewayCall::Leave));
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_chat_is_sent_and_holds_correction_until_accepted() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.set_status(status(0, false));
+    let notice = fx
+        .session
+        .handle(ClientInput::Chat(ChatText::parse("hi")?))
+        .await?;
+    assert_eq!(notice, None);
+    assert_eq!(
+        fx.gateway.calls(),
+        vec![GatewayCall::Chat(ChatText::parse("hi")?)]
+    );
+    assert_eq!(fx.player.commands(), vec![]);
+    let accepted = ClientInput::Server(ServerEvent::Accepted {
+        revision: Revision(4),
+    });
+    fx.session.handle(accepted).await?;
+    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn u_incoming_chat_is_a_notice_once() -> TestResult {
+    let mut fx = synced().await?;
+    let message = ChatMessage {
+        seq: ChatSeq(1),
+        author: MemberId(1),
+        author_name: DisplayName::parse("Ana")?,
+        text: ChatText::parse("hi")?,
+        sent_at: ServerInstant(50_000),
+    };
+    let input = ClientInput::Server(ServerEvent::Chat(message.clone()));
+    let notice = fx.session.handle(input.clone()).await?;
+    assert_eq!(notice, Some(Notice::Chat(message.clone())));
+    assert_eq!(fx.session.view().chat(), [message]);
+    assert_eq!(fx.session.view().revision(), Revision(4));
+    assert_eq!(fx.session.handle(input).await?, None);
+    assert_eq!(fx.session.view().chat().len(), 1);
     Ok(())
 }

@@ -7,8 +7,10 @@ use app::server::create_room::{CreateRoomError, CreateRoomRequest};
 use app::server::join_room::{JoinRoomError, JoinRoomRequest};
 use app::server::ports::{IdGenerator, RepositoryError, RoomRepository, ServerClock};
 use app::server::select_media::SelectMediaError;
+use app::server::send_chat::SendChatError;
 use app::server::submit_intent::SubmitIntentError;
 use axum::extract::ws::{Message, WebSocket};
+use domain::chat::ChatText;
 use domain::ids::{MemberId, RoomCode};
 use domain::media::MediaFingerprint;
 use domain::member::DisplayName;
@@ -79,6 +81,13 @@ enum Decision<'a> {
         request_id: u64,
         client_sent_ms: u64,
     },
+    /// Run the send-chat use case.
+    Chat {
+        request_id: u64,
+        code: RoomCode,
+        member: MemberId,
+        text: &'a str,
+    },
     /// Run the submit-intent use case.
     Intent {
         request_id: u64,
@@ -147,6 +156,7 @@ fn decide_awaiting_hello<'a>(
         | ClientMessage::Play { request_id }
         | ClientMessage::Pause { request_id }
         | ClientMessage::Seek { request_id, .. }
+        | ClientMessage::SendChat { request_id, .. }
         | ClientMessage::TimePing { request_id, .. } => Step::reply(
             error(
                 Some(*request_id),
@@ -170,7 +180,8 @@ fn decide_ready(message: &ClientMessage) -> Decision<'_> {
         ClientMessage::SelectMedia { request_id, .. }
         | ClientMessage::Play { request_id }
         | ClientMessage::Pause { request_id }
-        | ClientMessage::Seek { request_id, .. } => Decision::Reply(Step::reply(
+        | ClientMessage::Seek { request_id, .. }
+        | ClientMessage::SendChat { request_id, .. } => Decision::Reply(Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::NotInRoom,
@@ -244,6 +255,12 @@ fn decide_in_room<'a>(
             code: code.clone(),
             member,
             fingerprint: fingerprint.as_deref(),
+        },
+        ClientMessage::SendChat { request_id, text } => Decision::Chat {
+            request_id: *request_id,
+            code: code.clone(),
+            member,
+            text: text.as_str(),
         },
         ClientMessage::Play { request_id } => intent(request_id, PlaybackIntent::Play),
         ClientMessage::Pause { request_id } => intent(request_id, PlaybackIntent::Pause),
@@ -441,6 +458,15 @@ impl From<SubmitIntentError> for RoomOutcomeError {
     }
 }
 
+impl From<SendChatError> for RoomOutcomeError {
+    fn from(e: SendChatError) -> Self {
+        match e {
+            SendChatError::Room(e) => RoomOutcomeError::Room(e),
+            SendChatError::Repository(e) => RoomOutcomeError::Repository(e),
+        }
+    }
+}
+
 async fn select<R, I, C>(
     handlers: &Handlers<R, I, C>,
     request_id: u64,
@@ -459,6 +485,29 @@ where
     let outcome = handlers
         .select_media
         .execute(code, member, fingerprint)
+        .await
+        .map_err(RoomOutcomeError::from);
+    playback_reply(request_id, outcome)
+}
+
+async fn chat<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    request_id: u64,
+    code: &RoomCode,
+    member: MemberId,
+    text: &str,
+) -> ServerMessage
+where
+    R: RoomRepository + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    let text = match ChatText::parse(text) {
+        Ok(text) => text,
+        Err(e) => return error(Some(request_id), ErrorCode::InvalidRequest, e.to_string()),
+    };
+    let outcome = handlers
+        .send_chat
+        .execute(code, member, text)
         .await
         .map_err(RoomOutcomeError::from);
     playback_reply(request_id, outcome)
@@ -540,6 +589,15 @@ where
             fingerprint,
         } => {
             let reply = select(handlers, request_id, &code, member, fingerprint).await;
+            Step::reply(reply, state.clone())
+        }
+        Decision::Chat {
+            request_id,
+            code,
+            member,
+            text,
+        } => {
+            let reply = chat(handlers, request_id, &code, member, text).await;
             Step::reply(reply, state.clone())
         }
         Decision::Intent {
