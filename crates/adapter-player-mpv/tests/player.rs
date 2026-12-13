@@ -175,6 +175,19 @@ async fn load_reports_a_missing_file() {
 }
 
 #[tokio::test]
+async fn show_text_is_accepted() {
+    require_mpv!();
+    let (config, socket) = config("show-text");
+    let (player, events) = start(&config).await;
+    within(player.load(clip())).await.unwrap();
+    assert_eq!(
+        within(player.show_text("Ana: ${path}", Millis(1_000))).await,
+        Ok(())
+    );
+    shutdown(player, events, &socket).await;
+}
+
+#[tokio::test]
 async fn seek_is_exact_and_reported() {
     require_mpv!();
     let (config, socket) = config("seek");

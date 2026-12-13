@@ -27,6 +27,22 @@ pub const INITIAL_PINGS: usize = 5;
 pub const PING_INTERVAL: Millis = Millis(10_000);
 /// Clock samples kept; the oldest is dropped beyond this.
 pub const MAX_SAMPLES: usize = 16;
+/// How long a chat message stays on the video: long enough to read a sentence.
+pub const CHAT_OVERLAY: Millis = Millis(6_000);
+/// The most characters of one message drawn over the video; longer ones end with "…".
+pub const CHAT_OVERLAY_MAX_CHARS: usize = 200;
+
+/// The on-screen form of a chat message: `Name: text`, with the text cut to
+/// [`CHAT_OVERLAY_MAX_CHARS`] characters (not bytes) and `…` when it was cut.
+fn overlay_text(message: &ChatMessage) -> String {
+    let text = message.text.as_str();
+    let mut out = format!("{}: ", message.author_name.as_str());
+    out.extend(text.chars().take(CHAT_OVERLAY_MAX_CHARS));
+    if text.chars().count() > CHAT_OVERLAY_MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
 
 /// Everything that drives a session, merged into one stream by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -533,7 +549,17 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
             }
             ClientInput::Server(ServerEvent::Chat(message)) => {
                 match self.view.receive_chat(message.clone()) {
-                    Applied::Applied => Some(Notice::Chat(message)),
+                    Applied::Applied => {
+                        if message.author != self.view.me() {
+                            let overlay = overlay_text(&message);
+                            match self.player.show_text(&overlay, CHAT_OVERLAY).await {
+                                Err(PlayerError::Exited) => return Err(PlayerError::Exited.into()),
+                                // Cosmetic: a failed overlay never ends the session.
+                                Ok(()) | Err(PlayerError::Failed(_)) => {}
+                            }
+                        }
+                        Some(Notice::Chat(message))
+                    }
                     Applied::Stale => None,
                 }
             }

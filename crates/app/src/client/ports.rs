@@ -233,6 +233,14 @@ pub trait MediaPlayer {
         &self,
         command: PlayerCommand,
     ) -> impl Future<Output = Result<(), PlayerError>> + Send;
+
+    /// Shows `text` over the video for `duration` (an on-screen message; mpv's OSD).
+    /// Purely cosmetic: callers may ignore `PlayerError::Failed`.
+    fn show_text(
+        &self,
+        text: &str,
+        duration: Millis,
+    ) -> impl Future<Output = Result<(), PlayerError>> + Send;
 }
 
 impl<P: MediaPlayer + Sync> MediaPlayer for &P {
@@ -248,6 +256,13 @@ impl<P: MediaPlayer + Sync> MediaPlayer for &P {
     ) -> impl Future<Output = Result<(), PlayerError>> + Send {
         (**self).command(command)
     }
+    fn show_text(
+        &self,
+        text: &str,
+        duration: Millis,
+    ) -> impl Future<Output = Result<(), PlayerError>> + Send {
+        (**self).show_text(text, duration)
+    }
 }
 
 impl<P: MediaPlayer + Send + Sync> MediaPlayer for Arc<P> {
@@ -262,6 +277,13 @@ impl<P: MediaPlayer + Send + Sync> MediaPlayer for Arc<P> {
         command: PlayerCommand,
     ) -> impl Future<Output = Result<(), PlayerError>> + Send {
         (**self).command(command)
+    }
+    fn show_text(
+        &self,
+        text: &str,
+        duration: Millis,
+    ) -> impl Future<Output = Result<(), PlayerError>> + Send {
+        (**self).show_text(text, duration)
     }
 }
 

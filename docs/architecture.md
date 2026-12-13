@@ -55,8 +55,8 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    window. Two-window sync with a display is still to be checked by hand.
 5. **`adapter-fingerprint`** [done] (plan 010), **a server passphrase**
    [done] (plan 011), **and chat** [done] (plan 012; in the terminal for
-   now). Chat drawn over the video with mpv's `show-text` is a small
-   follow-up (a `MediaPlayer` port method).
+   now). Chat is also drawn over the video with mpv's `show-text` (plan
+   018, a `MediaPlayer` port method).
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
    The Windows build itself is done (plans 013, 014):
@@ -299,8 +299,9 @@ Client (`app::client::ports`) [done], with the same async/forwarding style:
   `not_host`, `no_active_media`, and `invalid_request` to their own
   variants; anything else to `Internal`. Fake: `FakeGateway`.
 - `MediaPlayer`: `load(path)` opens the file paused at the start and
-  returns its duration; `status() -> PlayerStatus`; `command(PlayerCommand)`.
-  Its `PlayerEvent`s reach the session as inputs, never through a
+  returns its duration; `status() -> PlayerStatus`; `command(PlayerCommand)`;
+  `show_text(text, duration)` (cosmetic; mpv's OSD, sent with the `raw`
+  prefix so no property expansion). Its `PlayerEvent`s reach the session as inputs, never through a
   callback. Fake: `FakePlayer` (applies commands to its status).
 - `MediaFingerprinter`: `fingerprint(path)`. Fake: `FixedFingerprinter`.
 The UI reads the session's accessors (`view`, `offset`, `active_is_local`)
@@ -595,6 +596,14 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   - **On Windows the window mode opens no console.** It logs to a file
     next to the `.exe`, so problems can be sent to the owner. The terminal
     mode logs to the terminal.
+- **Chat over the video** (plan 018). The session shows other members'
+  messages only (never your own echo, never a stale one) as `Name: text`
+  through `MediaPlayer::show_text`, for 6 s, cut to 200 characters plus
+  `…`. The adapter sends mpv's `show-text` with the `raw` prefix: the text
+  is user-typed, and mpv expands `${...}` properties in it by default
+  (e.g. `${path}` would reveal the local file path on another screen). A
+  failed overlay (`PlayerError::Failed`) is ignored and never ends the
+  session; only `Exited` does.
 - **Client targets: Linux and Windows** (user decision). Windows builds come
   from either host (plan 014): cross-compiled with MinGW on Linux or built
   natively with MSVC on Windows, and packaged as a zip with `mpv.exe`.
@@ -813,7 +822,7 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   an mpsc channel, not with tokio's `Stdin`, whose pending read can't be
   cancelled and would hold up shutdown until Enter. The thread is never
   joined. A closed stdin only turns chat off, not the session. Chat over
-  the video (mpv `show-text`) is a follow-up.
+  the video (mpv `show-text`) is drawn too (plan 018).
 - **The Windows client is cross-compiled with MinGW, and aws-lc-rs
   stays** (plan 013). aws-lc-sys builds with `x86_64-w64-mingw32-gcc`
   alone. rustls's default features turn on its `prebuilt-nasm`, so it

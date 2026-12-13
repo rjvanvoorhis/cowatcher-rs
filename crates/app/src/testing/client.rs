@@ -219,6 +219,8 @@ struct PlayerState {
     status: PlayerStatus,
     loaded: Vec<PathBuf>,
     commands: Vec<PlayerCommand>,
+    shown: Vec<(String, Millis)>,
+    show_text_fails: bool,
     exited: bool,
 }
 
@@ -246,8 +248,11 @@ struct PlayerState {
 /// assert_eq!(player.take_commands(), vec![PlayerCommand::Seek(Millis(5_000)), PlayerCommand::Resume]);
 /// assert!(player.commands().is_empty());
 /// assert_eq!(player.loaded(), vec![Path::new("film.mkv").to_path_buf()]);
+/// player.show_text("Ana: hi", Millis(6_000)).await?;
+/// assert_eq!(player.shown(), vec![("Ana: hi".to_owned(), Millis(6_000))]);
 /// player.exit();
 /// assert_eq!(player.status().await, Err(PlayerError::Exited));
+/// assert_eq!(player.show_text("x", Millis(1)).await, Err(PlayerError::Exited));
 /// # Ok(())
 /// # }
 /// ```
@@ -273,6 +278,8 @@ impl FakePlayer {
                 status: PAUSED_AT_START,
                 loaded: Vec::new(),
                 commands: Vec::new(),
+                shown: Vec::new(),
+                show_text_fails: false,
                 exited: false,
             }),
         }
@@ -294,6 +301,17 @@ impl FakePlayer {
     #[must_use]
     pub fn take_commands(&self) -> Vec<PlayerCommand> {
         std::mem::take(&mut lock(&self.state).commands)
+    }
+
+    /// Texts passed to `show_text` with their durations, in order.
+    #[must_use]
+    pub fn shown(&self) -> Vec<(String, Millis)> {
+        lock(&self.state).shown.clone()
+    }
+
+    /// From now on `show_text` fails with `Failed` (everything else still works).
+    pub fn fail_show_text(&self) {
+        lock(&self.state).show_text_fails = true;
     }
 
     /// Overrides the status the player reports.
@@ -343,6 +361,23 @@ impl MediaPlayer for FakePlayer {
                 PlayerCommand::Pause => state.status.paused = true,
                 PlayerCommand::Resume => state.status.paused = false,
             }
+            Ok(())
+        };
+        ready(result)
+    }
+
+    fn show_text(
+        &self,
+        text: &str,
+        duration: Millis,
+    ) -> impl Future<Output = Result<(), PlayerError>> + Send {
+        let mut state = lock(&self.state);
+        let result = if state.exited {
+            Err(PlayerError::Exited)
+        } else if state.show_text_fails {
+            Err(PlayerError::Failed("show_text".to_owned()))
+        } else {
+            state.shown.push((text.to_owned(), duration));
             Ok(())
         };
         ready(result)

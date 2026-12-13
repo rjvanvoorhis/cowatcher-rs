@@ -315,4 +315,16 @@ impl MediaPlayer for MpvPlayer {
         };
         self.request(request).await.map(|_| ())
     }
+
+    async fn show_text(&self, text: &str, duration: Millis) -> Result<(), PlayerError> {
+        // "raw": never expand ${...} in user-typed text (it could reveal properties such as the file path).
+        self.request(vec![
+            json!("raw"),
+            json!("show-text"),
+            json!(text),
+            json!(duration.0),
+        ])
+        .await
+        .map(|_| ())
+    }
 }

@@ -510,6 +510,82 @@ async fn u_incoming_chat_is_a_notice_once() -> TestResult {
     Ok(())
 }
 
+fn chat_from(
+    author: u64,
+    name: &str,
+    text: &str,
+) -> Result<ChatMessage, Box<dyn std::error::Error>> {
+    Ok(ChatMessage {
+        seq: ChatSeq(1),
+        author: MemberId(author),
+        author_name: DisplayName::parse(name)?,
+        text: ChatText::parse(text)?,
+        sent_at: ServerInstant(50_000),
+    })
+}
+
+#[tokio::test]
+async fn ua_others_chat_is_shown_over_the_video() -> TestResult {
+    let mut fx = synced().await?;
+    let input = ClientInput::Server(ServerEvent::Chat(chat_from(1, "Ana", "hi")?));
+    fx.session.handle(input).await?;
+    assert_eq!(
+        fx.player.shown(),
+        vec![("Ana: hi".to_owned(), CHAT_OVERLAY)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ub_own_chat_is_not_shown() -> TestResult {
+    let mut fx = synced().await?;
+    let input = ClientInput::Server(ServerEvent::Chat(chat_from(2, "Bo", "hi")?));
+    let notice = fx.session.handle(input).await?;
+    assert!(matches!(notice, Some(Notice::Chat(_))));
+    assert_eq!(fx.player.shown().len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn uc_stale_chat_is_not_shown_again() -> TestResult {
+    let mut fx = synced().await?;
+    let input = ClientInput::Server(ServerEvent::Chat(chat_from(1, "Ana", "hi")?));
+    fx.session.handle(input.clone()).await?;
+    fx.session.handle(input).await?;
+    assert_eq!(fx.player.shown().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ud_long_chat_is_cut_by_chars() -> TestResult {
+    let mut fx = synced().await?;
+    let long = "é".repeat(250);
+    let input = ClientInput::Server(ServerEvent::Chat(chat_from(1, "Ana", &long)?));
+    fx.session.handle(input).await?;
+    let expected = format!("Ana: {}…", "é".repeat(CHAT_OVERLAY_MAX_CHARS));
+    assert_eq!(fx.player.shown(), vec![(expected, CHAT_OVERLAY)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ue_overlay_exit_ends_the_session() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.exit();
+    let input = ClientInput::Server(ServerEvent::Chat(chat_from(1, "Ana", "hi")?));
+    assert!(fx.session.handle(input).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn uf_failed_overlay_does_not_end_the_session() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.fail_show_text();
+    let message = chat_from(1, "Ana", "hi")?;
+    let input = ClientInput::Server(ServerEvent::Chat(message.clone()));
+    assert_eq!(fx.session.handle(input).await?, Some(Notice::Chat(message)));
+    Ok(())
+}
+
 async fn lost(fx: &mut Fx) -> TestResult {
     let notice = fx
         .session

@@ -176,3 +176,19 @@ argument.
   by byte index.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 86k
+  tokens, 22 tool uses, about 8 minutes.
+- **Verification (Opus):** read the mpv `show_text`, `overlay_text` and the
+  session's chat arm against the plan.
+  - The `raw` prefix is kept, and the text is cut by chars.
+  - Only others' messages are shown.
+  - `Exited` propagates and `Failed` is ignored.
+  - There is no new `#[allow]` or `#[expect]`, and nothing outside "Files
+    to touch" changed.
+- **Deviations, accepted:**
+  - `FakePlayer::fail_show_text()` was added to test the `Failed` case.
+  - One extra test checks that `Exited` propagates.
+- **Checks (re-run here):** `scripts/check.sh` passes 4/4, with 403 tests.
+- **Deferred to the Linux machine:** `show_text_is_accepted` against a live
+  mpv. It skips here, with no mpv installed.
