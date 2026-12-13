@@ -42,6 +42,31 @@ pub struct ActiveMedia {
 }
 
 impl ActiveMedia {
+    /// An active item as a client learns it from the server. `Room` never
+    /// accepts one from outside, so its own invariant is unaffected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::media::MediaFingerprint;
+    /// use domain::playback::PlaybackState;
+    /// use domain::room::ActiveMedia;
+    /// use domain::time::Millis;
+    ///
+    /// let playback = PlaybackState::paused(Millis(0), Millis(90_000))?;
+    /// let active = ActiveMedia::new(MediaFingerprint::parse("abc")?, playback);
+    /// assert_eq!(active.fingerprint().as_str(), "abc");
+    /// assert_eq!(active.playback(), &playback);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn new(fingerprint: MediaFingerprint, playback: PlaybackState) -> Self {
+        ActiveMedia {
+            fingerprint,
+            playback,
+        }
+    }
+
     /// Which item (by fingerprint) is active.
     #[must_use]
     pub fn fingerprint(&self) -> &MediaFingerprint {

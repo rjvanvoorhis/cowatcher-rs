@@ -349,3 +349,31 @@ got: Revision(3) }`, with the view unchanged.
 
 ## Routing log
 
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip (no
+  follow-ups). About 83k tokens, 12 tool uses, 1 min 45 s.
+- **Verification:**
+  - **Diff:** compared against `ff548c9`. Only `crates/domain/src` changed
+    (3 modified, 3 new). No new `#[allow]`/`#[expect]`.
+  - **`room.rs` and `time.rs`:** contain only `ActiveMedia::new` and
+    `Millis::abs_diff`.
+  - **`correction`:** matches the sketch. The clock converts only through
+    `ClockOffset::to_server`; acceptance check 4's grep found
+    `ServerInstant(` only in doctests and tests.
+  - **`EchoFilter`:** `retain(<= ECHO_WINDOW)` keeps a command exactly at
+    the window, and the first match is used up.
+  - **`RoomView::apply`:** validates before changing anything, in every arm.
+  - **Tables:** every named boundary row in the plan is present in the
+    drift and echo tables.
+- **Checks, re-run by the verifier:** `scripts/check.sh` all pass, 198 tests
+  (up from 173). Acceptance checks 1–4 pass.
+- **Deviations, all accepted:**
+  1. The drift table was split into three tests: clippy
+     `too_many_lines` (124/100) fired, and the plan forbids `#[allow]`.
+  2. `MemberLeft` naming the leaver as the new host is rejected. This
+     follows from the plan's "check the new host against the members minus
+     the leaver" and closes a real hole.
+  3. An extra doctest on `ActiveMedia::new`.
+- **Notes for next time:** the cheapest run so far (83k tokens, 12 tool
+  uses). Pure domain plans with exact tables carry over almost mechanically.
+  Even test functions hit `too_many_lines`: a plan with a big table should
+  say to group rows into several test functions.

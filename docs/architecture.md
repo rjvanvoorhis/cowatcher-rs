@@ -121,10 +121,28 @@ trip rounded up. `ClockOffset::estimate(samples)` is pure: the
 lowest-round-trip sample, the later one on a tie. `to_server`/`to_local`
 convert, saturating at 0 and `u64::MAX`.
 
-**Correction** [next]: the client's pure decision of what to do to the local
-player given the room's state, the clock offset, and the player's reported
-position: `None | Seek(Millis) | Play | Pause` (and possibly rate nudging
-later). Thresholds are named constants in `domain`.
+**Correction** [done]: `domain::drift`. `correction(target, offset, now,
+player)` is the client's pure decision of what to tell the local player:
+`Correction { seek: Option<Millis>, pause: Option<bool> }`, sent as seek then
+pause/resume (`commands()`). It seeks when the player is more than
+`PLAYING_TOLERANCE` (300 ms) plus the offset's uncertainty away while
+playing, or more than `PAUSED_TOLERANCE` (100 ms) away while paused. At the
+tolerance is not a drift. Nothing is done while the player is seeking. Rate
+nudging may come later.
+
+**Echo filter** [done]: `domain::echo`. `EchoFilter` records `PlayerCommand`s
+(`Seek | Pause | Resume`) and classifies each `PlayerEvent` (`Paused |
+Resumed | Seeked { to }`) as `Echo` or `User`. A matching expectation within
+`ECHO_WINDOW` (3,000 ms local) is used up; seek echoes match within
+`SEEK_ECHO_TOLERANCE` (250 ms). `PlayerEvent::intent()` turns a user action
+into a `PlaybackIntent`.
+
+**RoomView** [done]: `domain::view`. The client's copy of a room, built from
+`RoomViewParts` (`me` and `host` must be members, and the active item must
+be listed) and advanced by `RoomUpdate`s. The next revision applies; an
+older or equal one is `Stale`; a skipped one is `Gap`, and the caller must
+resync. It validates before changing anything. `ActiveMedia::new` exists so
+clients can build one.
 
 ## Sync semantics
 
@@ -193,7 +211,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 
 | Crate | Side | Status |
 |---|---|---|
-| `domain` | both | [done] (rooms, members, media, chat, playback) |
+| `domain` | both | [done] (rooms, members, media, chat, playback, clock offset, client drift, echo, and room view) |
 | `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`; client: [next] |
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
@@ -375,6 +393,15 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   LLM's context. For the same reason `CLAUDE.md` no longer imports this file:
   it is read on demand.
 
+- **Client sync decisions are pure `domain` logic** (plan 005), with
+  thresholds sized for the two users' link (see Users and deployment). The
+  playing tolerance adds the clock offset's uncertainty, because a drift
+  smaller than the clock error can't be seen. Every threshold is a named
+  constant, tested at, one below, and one above.
+- **The client view relies on contiguous revisions** (plan 005): every
+  revision bump a client can observe must be broadcast as exactly one event.
+  When `add_media` goes on the wire it must publish an event, or every
+  client sees a `Gap`.
 - **The client is mpv in its own window plus an `egui`/`eframe` window**
   (user decision). mpv is portable on Windows (no installer, so it ships in
   the zip), plays nearly everything, and reports pause, seek, and position

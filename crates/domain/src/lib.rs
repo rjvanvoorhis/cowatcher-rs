@@ -5,9 +5,12 @@
 
 pub mod chat;
 pub mod clock;
+pub mod drift;
+pub mod echo;
 pub mod ids;
 pub mod media;
 pub mod member;
 pub mod playback;
 pub mod room;
 pub mod time;
+pub mod view;

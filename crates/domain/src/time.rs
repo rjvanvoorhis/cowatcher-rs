@@ -21,6 +21,21 @@ use std::fmt;
 pub struct Millis(pub u64);
 
 impl Millis {
+    /// The distance between two positions, whichever is larger.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::time::Millis;
+    ///
+    /// assert_eq!(Millis(10_400).abs_diff(Millis(10_000)), Millis(400));
+    /// assert_eq!(Millis(10_000).abs_diff(Millis(10_400)), Millis(400));
+    /// ```
+    #[must_use]
+    pub const fn abs_diff(self, other: Millis) -> Millis {
+        Millis(self.0.abs_diff(other.0))
+    }
+
     /// Adds two lengths, stopping at `u64::MAX` instead of overflowing.
     #[must_use]
     pub const fn saturating_add(self, other: Millis) -> Millis {
