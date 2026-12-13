@@ -14,7 +14,8 @@ app.workspace = true
 domain.workspace = true
 adapter-ws-client.workspace = true
 adapter-player-mpv.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync", "fs"] }
+adapter-fingerprint.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

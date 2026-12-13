@@ -4,7 +4,8 @@ Status key: **[done]** implemented, **[next]** planned for the first pass,
 **[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004). The client's sync logic
 (plan 005), its `app` layer (plan 006: ports, `ClientSession`, fakes), and
 its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
-its mpv player adapter on Linux (plan 008) exist, but no client binary yet; the
+its mpv player adapter on Linux (plan 008), a command-line client (plan 009),
+and its media fingerprint adapter (plan 010) exist; the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -30,9 +31,9 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–009 are done: the full server side, the client's pure sync
-logic, the client `app` layer, the client WebSocket and mpv adapters, and a
-command-line client. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+Plans 001–010 are done: the full server side, the client's pure sync
+logic, the client `app` layer, the client WebSocket, mpv, and fingerprint
+adapters, and a command-line client. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
@@ -49,7 +50,7 @@ command-line client. Next, in order (each a `/write-plan` -> `/implement-plan` r
    `cowatcher-client --name NAME --file PATH [--join CODE]`, to test real
    sync over the NZ link before any GUI. Playback is controlled in the mpv
    window. Two-window sync with a display is still to be checked by hand.
-5. **`adapter-fingerprint`, a server passphrase (needed before
+5. **`adapter-fingerprint`** [done] (plan 010), **a server passphrase (needed before
    deployment), and chat.**
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
@@ -270,7 +271,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] on Linux (Unix socket); Windows named pipe [next] |
-| `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
+| `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
 | `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`) | client | [done] on Linux (command line) |
@@ -580,12 +581,23 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   plan 009) and prints `Room code: <CODE>` on stdout (logs go to stderr).
   With `--join CODE` it joins that room instead. Only a client can create a
   room, so a join-only command line could never be used on its own.
-- **A stopgap fingerprint, `size:<bytes>`** (user decision, plan 009):
-  `SizeFingerprinter` in `bin-client` implements `MediaFingerprinter` from
-  the file's size until `adapter-fingerprint` (roadmap 5) replaces it.
-  Byte-identical copies always match; a different file of the same size
-  would match too. Like `bin-server`'s `ServerIds` and `MonotonicClock`, it
-  implements a port and belongs to no adapter yet.
+- **A stopgap fingerprint, `size:<bytes>`** (user decision, plan 009),
+  computed by `SizeFingerprinter` in `bin-client`. Replaced in plan 010
+  by `adapter-fingerprint`.
+- **The fingerprint format is `cw1:<size>:<sha256-hex>`** (plan 010).
+  Both clients must compute exactly the same string, so this is a contract
+  between clients, though not part of `protocol`. `<size>` is the file
+  length in decimal, and the hash is 64 lowercase hex digits (at most 89
+  characters in all). A file of at most 16 MiB is hashed whole. A larger
+  file is hashed over 16 ranges of 1 MiB each, concatenated: range `i`
+  starts at `(size - 1 MiB) * i / 15` (integer division), so the first
+  starts at 0 and the last ends at `size`. The size is in the string, not
+  the hash input. SHA-256 comes from `sha2`, which is pure Rust and so
+  cross-compiles to Windows without a C toolchain, unlike `blake3`'s
+  default build. Any change to the hash or the sampling gets a new prefix
+  (`cw2`); clients on different versions then see a mismatch, which is
+  safe. The crate's tests pin known answers, computed independently with
+  Python's `hashlib`.
 - **One `tokio::select!` per loop iteration in place of one mpsc channel**
   (plan 009; idiomatic Rust over the earlier wording). `event_loop::run`
   selects (biased: shutdown, server, player, tick) one input, then awaits

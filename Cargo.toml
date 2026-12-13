@@ -24,12 +24,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 rustls = "0.23"
+sha2 = "0.11"
 domain = { path = "crates/domain" }
 app = { path = "crates/app" }
 protocol = { path = "crates/protocol" }
 adapter-ws-server = { path = "crates/adapter-ws-server" }
 adapter-ws-client = { path = "crates/adapter-ws-client" }
 adapter-player-mpv = { path = "crates/adapter-player-mpv" }
+adapter-fingerprint = { path = "crates/adapter-fingerprint" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

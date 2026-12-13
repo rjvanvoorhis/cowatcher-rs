@@ -322,3 +322,27 @@ Tests, each checked against the Context table:
   there's nothing to migrate.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` agent; one round-trip, no follow-ups.
+  About 50k tokens, 6 tool uses, about 63 s.
+- **Deviations (all accepted, all to satisfy clippy pedantic):**
+  `sample_ranges` builds its one-range result with
+  `std::iter::once(0..size).collect()` instead of `vec![0..size]`
+  (`single_range_in_vec_init`); the hex is built with `fold` and `write!`
+  instead of `map(format!).collect()` (`format_collect`), with identical
+  output; and `tests/fingerprint.rs` has a file-level
+  `#![expect(clippy::unwrap_used, reason = ...)]`, because
+  `allow-unwrap-in-tests` doesn't cover a helper outside a `#[test]` fn.
+  There was no scope creep, and nothing outside "Files to touch" changed.
+- **Verification (re-run by the verifier):** `scripts/check.sh` passed
+  (fmt, clippy, 287 tests passed with 1 ignored, deps).
+  `cargo test -p adapter-fingerprint` passed (9 integration tests, plus 1
+  doctest covering all five `sample_ranges` rows), and every known answer
+  matches the plan's table. `cargo tree --depth 1` shows `app`, `domain`,
+  `sha2` 0.11.3, and `tokio`. The `SizeFingerprinter` grep is clean.
+- **Not run:** the optional hand test with two clients, mpv, and a real
+  video.
+- **Docs:** architecture.md now has the `cw1` format in Decisions (the
+  stopgap entry is marked as replaced), and its status line, Roadmap, and
+  Crate layout show plan 010 as done. The status line also said "no client
+  binary yet", stale since plan 009, which is fixed too.

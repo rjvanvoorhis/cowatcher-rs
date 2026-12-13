@@ -4,8 +4,8 @@
 
 mod clock;
 mod event_loop;
-mod fingerprint;
 
+use adapter_fingerprint::SampledFingerprinter;
 use adapter_player_mpv::{MpvConfig, MpvPlayer};
 use adapter_ws_client::WsGateway;
 use anyhow::Context;
@@ -18,7 +18,6 @@ use domain::ids::RoomCode;
 use domain::media::MediaTitle;
 use domain::member::DisplayName;
 use event_loop::Ending;
-use fingerprint::SizeFingerprinter;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -143,16 +142,18 @@ where
     let clock = MonotonicLocalClock::new();
     let mut session = match mode {
         Mode::Create(request) => {
-            let session = ClientSession::create(gateway, player, clock, SizeFingerprinter, request)
-                .await
-                .context("creating the room")?;
+            let session =
+                ClientSession::create(gateway, player, clock, SampledFingerprinter, request)
+                    .await
+                    .context("creating the room")?;
             println!("Room code: {}", session.view().code());
             session
         }
         Mode::Join(request) => {
-            let session = ClientSession::join(gateway, player, clock, SizeFingerprinter, request)
-                .await
-                .context("joining the room")?;
+            let session =
+                ClientSession::join(gateway, player, clock, SampledFingerprinter, request)
+                    .await
+                    .context("joining the room")?;
             println!("Joined room {}", session.view().code());
             if !session.active_is_local() {
                 tracing::warn!(
