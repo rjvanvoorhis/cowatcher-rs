@@ -1,5 +1,5 @@
 //! Client-side mpv adapter: implements `app::client::ports::MediaPlayer` over
-//! mpv's JSON IPC on a Unix socket.
+//! mpv's JSON IPC (a Unix socket on Linux, a named pipe on Windows).
 //!
 //! The adapter starts mpv itself ([`MpvPlayer::start`]) and talks to it over
 //! `--input-ipc-server`. One task owns the socket and the child process.
@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::net::UnixStream;
+#[cfg(unix)]
+use tokio::net::UnixStream as IpcStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient as IpcStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
@@ -58,11 +61,13 @@ const MPV_ARGS: [&str; 6] = [
 /// ```
 #[derive(Debug, Clone)]
 pub struct MpvConfig {
-    /// The mpv executable (default `mpv`, looked up on `PATH`).
+    /// The mpv executable (default `mpv`, looked up on `PATH`; the client
+    /// binary passes a bundled one when present).
     pub program: PathBuf,
     /// Passed after the adapter's own options, so they win (e.g. `--no-config --vo=null` in tests).
     pub extra_args: Vec<OsString>,
-    /// The IPC socket path; `None` picks a fresh one in the temp directory.
+    /// The IPC socket path (Unix) or pipe name (Windows, `\\.\pipe\...`);
+    /// `None` picks a fresh one.
     pub socket_path: Option<PathBuf>,
 }
 
@@ -93,21 +98,53 @@ pub struct MpvPlayer {
     commands: mpsc::Sender<Command>,
 }
 
+static NEXT_IPC: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
 fn default_socket_path() -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
         "cowatcher-mpv-{}-{}.sock",
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        NEXT_IPC.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// A pipe name, not a file: `\\.\pipe\` is the pipe namespace.
+#[cfg(windows)]
+fn default_socket_path() -> PathBuf {
+    PathBuf::from(format!(
+        r"\\.\pipe\cowatcher-mpv-{}-{}",
+        std::process::id(),
+        NEXT_IPC.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// mpv leaves its Unix socket file behind; a Windows pipe goes away with mpv.
+pub(crate) async fn remove_ipc_file(path: &Path) {
+    if cfg!(unix) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+#[cfg(unix)]
+async fn open_ipc(path: &Path) -> std::io::Result<IpcStream> {
+    IpcStream::connect(path).await
+}
+
+/// mpv creates the pipe some time after starting; until then this fails
+/// (`NotFound`, or `ERROR_PIPE_BUSY`), and `connect` polls again.
+#[cfg(windows)]
+#[expect(clippy::unused_async, reason = "same signature as the Unix version")]
+async fn open_ipc(path: &Path) -> std::io::Result<IpcStream> {
+    tokio::net::windows::named_pipe::ClientOptions::new().open(path)
 }
 
 async fn connect(
     socket_path: &Path,
     child: &mut tokio::process::Child,
-) -> Result<UnixStream, StartError> {
+) -> Result<IpcStream, StartError> {
     loop {
-        if let Ok(stream) = UnixStream::connect(socket_path).await {
+        if let Ok(stream) = open_ipc(socket_path).await {
             return Ok(stream);
         }
         if let Some(status) = child.try_wait().map_err(StartError::Spawn)? {
@@ -175,12 +212,12 @@ impl MpvPlayer {
         let stream = match timeout(START_TIMEOUT, connect(&socket_path, &mut child)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
-                let _ = tokio::fs::remove_file(&socket_path).await;
+                remove_ipc_file(&socket_path).await;
                 return Err(e);
             }
             Err(_) => {
                 let _ = child.kill().await;
-                let _ = tokio::fs::remove_file(&socket_path).await;
+                remove_ipc_file(&socket_path).await;
                 return Err(StartError::TimedOut);
             }
         };

@@ -4,7 +4,7 @@ Status key: **[done]** implemented, **[next]** planned for the first pass,
 **[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004). The client's sync logic
 (plan 005), its `app` layer (plan 006: ports, `ClientSession`, fakes), and
 its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
-its mpv player adapter on Linux (plan 008), a command-line client (plan 009),
+its mpv player adapter on Linux and Windows (plan 008, plan 013), a command-line client (plan 009),
 and its media fingerprint adapter (plan 010) exist, the server can
 require a passphrase (plan 011), and members can chat (plan 012); the
 rest below is still the planned model. Revise it as behaviors get built: the
@@ -43,10 +43,10 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    requests); in-memory fakes. Settles the client event-loop shape.
 2. **`adapter-ws-client`** [done] (plan 007): implements `SessionGateway`; a
    two-clients-one-server test against the real server (`bin-e2e`).
-3. **`adapter-player-mpv`** [done on Linux] (plan 008): a Unix socket,
-   tested against a live mpv. The Windows named pipe and finding `mpv.exe`
-   next to the client are a follow-up (`connection::run` is already generic
-   over the stream).
+3. **`adapter-player-mpv`** [done] (plan 008): a Unix socket,
+   tested against a live mpv. The Windows named pipe and the bundled
+   `mpv.exe` lookup came in plan 013 (compile-checked; first run on Windows
+   at packaging).
 4. **A minimal command-line `bin-client` on Linux** [done] (plan 009):
    `cowatcher-client --name NAME --file PATH [--join CODE]`, to test real
    sync over the NZ link before any GUI. Playback is controlled in the mpv
@@ -57,6 +57,8 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    follow-up (a `MediaPlayer` port method).
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
+   The Windows build itself is done (plan 013): `scripts/check-windows.sh`
+   cross-compiles the client; the zip is still to do.
 
 ## Behaviors
 
@@ -277,11 +279,11 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection, playback intents, and chat |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
-| `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] on Linux (Unix socket); Windows named pipe [next] |
+| `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`) | client | [done] on Linux (command line) |
+| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux, and Windows by cross-compile) |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -526,9 +528,8 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   compiled in, so the OS certificate store doesn't matter. The
   `rustls-tls-webpki-roots` feature of tokio-tungstenite brings no crypto
   provider, so `WsGateway::connect` installs aws-lc-rs explicitly (ring's
-  `default_provider` is deprecated). The `aws-lc-sys` cross-compile to
-  `x86_64-pc-windows-gnu` is unverified; that check belongs to roadmap 6,
-  with native-tls as a Windows-only fallback.
+  `default_provider` is deprecated). The cross-compile to
+  `x86_64-pc-windows-gnu` works (plan 013), so native-tls is not needed.
 - **Whole-system tests live in a test-only crate, `bin-e2e`** (user
   decision, plan 007). Adapters may not depend on each other, dev
   dependencies included, so a test that needs both WebSocket adapters goes
@@ -668,6 +669,23 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   cancelled and would hold up shutdown until Enter. The thread is never
   joined. A closed stdin only turns chat off, not the session. Chat over
   the video (mpv `show-text`) is a follow-up.
+- **The Windows client is cross-compiled with MinGW, and aws-lc-rs
+  stays** (plan 013). aws-lc-sys builds with `x86_64-w64-mingw32-gcc`
+  alone. rustls's default features turn on its `prebuilt-nasm`, so it
+  needs no nasm or cmake. The `.exe` imports only Windows system DLLs,
+  so the zip holds just the client and `mpv.exe`.
+  `scripts/check-windows.sh` checks clippy, the release build, and the
+  DLL imports. It is kept out of `check.sh` because not every machine
+  has MinGW.
+- **On Windows the mpv adapter uses a named pipe** (plan 013),
+  `\\.\pipe\cowatcher-mpv-<pid>-<n>`. The only platform code is the
+  stream type, its open call, the default name, and skipping the
+  socket-file removal. tokio's pipe `open` is synchronous and fails
+  until mpv creates the pipe, so the existing connect poll covers it.
+- **`bin-client` prefers the mpv next to its own executable** (plan
+  013): `mpv` plus the platform's exe suffix in `current_exe()`'s folder,
+  else `mpv` on `PATH`. Where the zip puts mpv is a packaging decision,
+  so the lookup lives in the composition root, not the adapter.
 
 ## Open questions
 
@@ -693,3 +711,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
    `ts.net` hostnames appear in certificate-transparency logs, so the server
    requires one server-wide passphrase at `hello` (see Decisions). Rate
    limiting is not planned.
+10. **The live mpv tests on Windows.** `tests/player.rs` passes a temp-dir
+   file path as `socket_path`. On Windows, mpv would turn that into a pipe
+   name that `ClientOptions::open` doesn't match, so if mpv is installed on a
+   Windows dev machine, those tests fail instead of skipping. Plan 013 left
+   this out of scope. Options: a per-platform test path helper, or skipping
+   the tests on Windows.

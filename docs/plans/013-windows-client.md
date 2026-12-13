@@ -325,6 +325,34 @@ Beyond `scripts/check.sh` (all four steps pass; the test count grows by 4):
 - `git diff --stat` touches only the files listed above, plus the new
   script and plan.
 
+### Host note: first run on a native Windows machine (MSVC)
+
+This run happens on Windows 11 with the `x86_64-pc-windows-msvc` host
+toolchain, Git Bash, no MinGW, and no mpv. The code and every file in
+"Files to touch" are implemented in full, exactly as specified. Only the
+checks change:
+
+- Run `scripts/check.sh` from Git Bash (`bash scripts/check.sh`). On main it
+  fails only with the `UnixStream` import error that step 1 fixes, so after
+  this plan all four steps must pass. Here, `check.sh` compiles the
+  `#[cfg(windows)]` code natively (including the `unused_async` `#[expect]`
+  in step 1.2) and runs the four new `bin-client` tests with
+  `EXE_SUFFIX = ".exe"`. The live mpv tests in `tests/player.rs` skip
+  (no mpv); that is expected.
+- Check the `#[cfg(unix)]` side by cross-checking:
+  `cargo clippy -p adapter-player-mpv --target x86_64-unknown-linux-gnu --all-targets -- -D warnings`
+  (if the target's std is missing, `rustup target add x86_64-unknown-linux-gnu`).
+  Only `adapter-player-mpv`: `bin-client` pulls in aws-lc-sys, which would
+  need a Linux C cross-compiler.
+- `scripts/check-windows.sh` is written in full, but here it must stop at its
+  guard: it prints `missing x86_64-w64-mingw32-gcc: ...` and exits 2. Check
+  that, and nothing more. The `pass  clippy/build/dlls` checks, the `objdump`
+  check, and the live-mpv socket-removal check are **deferred to the Linux
+  machine**. Do not install MinGW or mpv, and do not try to emulate the
+  checks.
+- Do not change `check-windows.sh` to support an MSVC host. Its target stays
+  `x86_64-pc-windows-gnu`.
+
 ## Out of scope
 
 - The zip packaging (a script, or fetching `mpv.exe`), release
@@ -366,3 +394,35 @@ Beyond `scripts/check.sh` (all four steps pass; the test count grows by 4):
   IPC file removal.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 79k
+  tokens, 15 tool uses, about 8 minutes.
+- **Host change before dispatch:** the plan was written on Linux, but this
+  run was on Windows 11 (MSVC host, no MinGW, no mpv). The verifier added
+  the "Host note" section to Acceptance checks. The code scope did not
+  change. On main, `check.sh` failed on this host with exactly the
+  `UnixStream` error that step 1 fixes.
+- **Verification (Opus):** the diff matches the plan hunk for hunk. The
+  `connection::run` drop order is unchanged. There is no new `#[allow]`; the
+  one `#[expect(clippy::unused_async)]` is the plan's own, and the MSVC
+  clippy run fulfilled it. Nothing outside "Files to touch" changed. Small
+  deviations, accepted: two test helpers (`temp_dir`, `mpv_name`). The
+  verifier fixed by hand two awkward line wraps (the lib.rs crate doc and
+  CLAUDE.md Setup).
+- **Checks passed here:**
+  - `scripts/check.sh`: all four steps, 323 tests. This includes native
+    Windows compilation of the `#[cfg(windows)]` code.
+  - `cargo clippy -p adapter-player-mpv --target x86_64-unknown-linux-gnu --all-targets -- -D warnings`:
+    clean, which covers the `#[cfg(unix)]` side.
+  - The four new `bin-client` tests pass with `EXE_SUFFIX = ".exe"`.
+  - `check-windows.sh` stops at its MinGW guard with exit 2, as expected.
+- **Deferred to the Linux machine:** `check-windows.sh`'s
+  `clippy`/`build`/`dlls` steps, the `objdump` DLL list, and
+  `cargo test -p adapter-player-mpv` against the live mpv (the
+  socket-removal assertions).
+- **Found in verification, not fixed (out of scope):** with mpv installed
+  on Windows, `tests/player.rs` would fail rather than skip, because it
+  uses a file path for the IPC. This is recorded as Open question 10 in
+  architecture.md.
+- **Commit note:** `scripts/check-windows.sh` was created on Windows. Stage
+  it with `git add --chmod=+x` so it is executable on Linux.

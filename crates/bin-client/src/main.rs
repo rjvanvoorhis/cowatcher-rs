@@ -97,6 +97,16 @@ fn title_for(file: &Path) -> anyhow::Result<MediaTitle> {
     MediaTitle::parse(&cut).context("cannot make a title from the file name")
 }
 
+/// The mpv to start: `mpv` (`mpv.exe` on Windows) in `exe_dir`, the client's
+/// own folder, where the Windows zip ships it; otherwise `mpv` on `PATH`.
+fn mpv_program(exe_dir: Option<&Path>) -> PathBuf {
+    let bundled = format!("mpv{}", std::env::consts::EXE_SUFFIX);
+    exe_dir
+        .map(|dir| dir.join(bundled))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("mpv"))
+}
+
 /// How many typed lines may wait for the loop.
 const CHAT_BUFFER: usize = 16;
 
@@ -138,10 +148,13 @@ async fn main() -> anyhow::Result<()> {
     let (gateway, mut server_events) = WsGateway::connect(&args.server, passphrase)
         .await
         .with_context(|| format!("connecting to {}", args.server))?;
+    let exe = std::env::current_exe().ok();
     let config = MpvConfig {
+        program: mpv_program(exe.as_deref().and_then(Path::parent)),
         extra_args: args.mpv_options,
         ..MpvConfig::default()
     };
+    tracing::debug!(program = %config.program.display(), "starting mpv");
     let (player, mut player_events) = MpvPlayer::start(&config).await.context("starting mpv")?;
 
     let result = watch(
@@ -331,5 +344,46 @@ mod tests {
             .unwrap();
         assert!(arg.is_hide_env_values_set());
         assert!(arg.is_hide_default_value_set());
+    }
+
+    /// A fresh empty directory for one test.
+    fn temp_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cowatcher-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mpv_name() -> String {
+        format!("mpv{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    #[test]
+    fn mpv_next_to_the_client_is_preferred() {
+        let dir = temp_dir("mpv_next_to_the_client_is_preferred");
+        let bundled = dir.join(mpv_name());
+        std::fs::write(&bundled, b"").unwrap();
+        assert_eq!(mpv_program(Some(&dir)), bundled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mpv_falls_back_to_path_when_not_bundled() {
+        let dir = temp_dir("mpv_falls_back_to_path_when_not_bundled");
+        assert_eq!(mpv_program(Some(&dir)), PathBuf::from("mpv"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mpv_falls_back_to_path_without_an_exe_dir() {
+        assert_eq!(mpv_program(None), PathBuf::from("mpv"));
+    }
+
+    #[test]
+    fn a_directory_named_mpv_is_not_a_program() {
+        let dir = temp_dir("a_directory_named_mpv_is_not_a_program");
+        std::fs::create_dir(dir.join(mpv_name())).unwrap();
+        assert_eq!(mpv_program(Some(&dir)), PathBuf::from("mpv"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

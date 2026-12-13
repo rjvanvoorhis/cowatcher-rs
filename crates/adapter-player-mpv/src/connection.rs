@@ -227,7 +227,7 @@ pub(crate) async fn run<S>(
         let _ = child.kill().await;
     }
     // mpv leaves the socket file behind.
-    let _ = tokio::fs::remove_file(&socket_path).await;
+    crate::remove_ipc_file(&socket_path).await;
     // Last: the events sender, so once the receiver ends, mpv is reaped and the socket is gone.
     drop(conn);
 }
