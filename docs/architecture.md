@@ -579,9 +579,14 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   the app window (mpv's `--wid` or libmpv) is deferred: much more platform
   work for little gain with two users.
 - **The window's shape** (user decisions, plans 018-019).
-  - **One binary, window by default.** `cowatcher-client` with no
-    `--name`/`--file` opens the window (double-click). With them it runs
-    the terminal mode as before.
+  - **Two binaries from `bin-client`** (user decision, revised).
+    - `cowatcher` is the window, with no console on Windows.
+    - `cowatcher-client` is the terminal mode, unchanged.
+    - The zip ships `cowatcher.exe` and `mpv.exe`.
+    - Why not one binary: Windows decides per executable whether it has a
+      console. A console-less `.exe` can't print to the terminal it was
+      started from without `AttachConsole`, and that needs `unsafe`, which
+      is forbidden workspace-wide.
   - **Picking the file:** a "Choose file…" button with the native dialog
     (the `rfd` crate), and dropping a file on the window.
   - **The first version shows:**
