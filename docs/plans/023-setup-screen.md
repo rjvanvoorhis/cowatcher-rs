@@ -607,3 +607,39 @@ ends with "theme, glyphs, and widgets per `docs/ui-styleguide.md` (plan
   `(host)`, `40.0`, the window size). Step 3 replaces them all at once.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip: about 84k
+  tokens, 15 tool uses and 3 minutes. No follow-up was needed.
+- **Verification (Opus):** read the whole diff against steps 1–6.
+  - Only the listed files changed. `Cargo.toml`s, `Cargo.lock`,
+    `widgets.rs`, `icon.rs`, `handle.rs`, the example and `settings.rs`
+    are untouched.
+  - No new `#[allow]`/`#[expect]`.
+  - The room screen changed only in the three `ERROR_COLOR` lines.
+  - `ended_screen` still runs before the `window_closed` check, as
+    `ending_message` did, and the screen is shown only after it.
+- **Deviations (accepted):** a private `App::problem_text(field)` helper
+  replaces the four inline lookups (same behavior), and `cargo fmt`
+  reflowed the plan's sketches. No scope creep.
+- **Checks (re-run by the verifier):** all passed.
+  - `scripts/check.sh`: 438 passed, 1 ignored.
+  - The `server_host` and `SetupProblem` doctests and `ended_screen`.
+  - `scripts/check-windows.sh`.
+  - Both greps print nothing, and the protected-paths `git diff --quiet`
+    succeeds.
+  - `timeout` on the `cowatcher` run exits 124 with no panic.
+- **Visual check:** not done in this session. There was no screenshot
+  tool, and a `request_screenshot` harness like plan 022's needs
+  temporary code inside the crate (`App` is crate-private) and a local
+  server. The look of the eight states in the acceptance list is
+  unverified.
+- **After verification (user request, hand-made by the verifier):**
+  - The room screen's Copy, Play/Pause and Leave are now glyph-only
+    `icon_button`/`danger_icon_button`s, ahead of step 3.
+  - `Copy` is redrawn as a clipboard and `Leave` as an open door with
+    an arrow out.
+  - `scripts/check.sh` passes.
+- **Visual check, follow-up:** the user wants permanent screenshot tests,
+  not throwaway harnesses. Plan 024's Phase 0 adds `egui_kittest`
+  snapshots of the six setup states, and these stand in for this plan's
+  screenshot check.

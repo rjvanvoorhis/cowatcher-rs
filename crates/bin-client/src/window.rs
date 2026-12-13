@@ -6,7 +6,7 @@ use crate::event_loop::{self, Ending};
 use crate::settings::{self, Settings};
 use crate::start::{Connected, Mode, Running, connect, enter, title_for, wait_for_player_exit};
 use adapter_player_mpv::MpvConfig;
-use adapter_ui_egui::{RoomScreen, Screen, Start, UiAction, UiHandle, notice_text};
+use adapter_ui_egui::{RoomScreen, Screen, Start, StartFailure, UiAction, UiHandle, notice_text};
 use app::client::session::{CreateRequest, JoinRequest, SessionError};
 use domain::ids::RoomCode;
 use domain::member::DisplayName;
@@ -33,10 +33,14 @@ fn mode_for(name: DisplayName, join: Option<RoomCode>, file: PathBuf) -> anyhow:
 }
 
 /// Shows why a start failed on the setup screen.
-fn show_setup_error(ui: &UiHandle, error: &anyhow::Error) {
+/// `connecting` is true when connecting (or the passphrase) failed.
+fn show_setup_error(ui: &UiHandle, error: &anyhow::Error, connecting: bool) {
     tracing::warn!("could not start: {error:#}");
     ui.show(Screen::Setup {
-        error: Some(format!("{error:#}")),
+        failure: Some(StartFailure {
+            message: format!("{error:#}"),
+            connecting,
+        }),
     });
 }
 
@@ -60,20 +64,29 @@ async fn connect_and_remember(
     Ok(connected)
 }
 
-/// What the ended screen says about how the session ended.
-fn ending_message(outcome: Result<Ending, SessionError>) -> String {
+/// The ended screen for how the session ended.
+fn ended_screen(outcome: Result<Ending, SessionError>) -> Screen {
     match outcome {
         Ok(Ending::PlayerClosed) => {
             tracing::info!("the player was closed; left the room");
-            "The player was closed, so you left the room.".to_owned()
+            Screen::Ended {
+                message: "The player was closed, so you left the room.".to_owned(),
+                failed: false,
+            }
         }
         Ok(Ending::Interrupted) => {
             tracing::info!("left the room");
-            "You left the room.".to_owned()
+            Screen::Ended {
+                message: "You left the room.".to_owned(),
+                failed: false,
+            }
         }
         Err(e) => {
             tracing::warn!("the session ended: {e}");
-            format!("The session ended: {e}")
+            Screen::Ended {
+                message: format!("The session ended: {e}"),
+                failed: true,
+            }
         }
     }
 }
@@ -108,7 +121,7 @@ pub async fn control(
         let mode = match mode_for(name, join, file) {
             Ok(mode) => mode,
             Err(e) => {
-                show_setup_error(&ui, &e);
+                show_setup_error(&ui, &e, false);
                 continue;
             }
         };
@@ -117,14 +130,14 @@ pub async fn control(
             match connect_and_remember(server, passphrase, settings_path.as_deref()).await {
                 Ok(connected) => connected,
                 Err(e) => {
-                    show_setup_error(&ui, &e);
+                    show_setup_error(&ui, &e, true);
                     continue;
                 }
             };
         let mut running = match enter(connected, &mpv, mode).await {
             Ok(running) => running,
             Err(e) => {
-                show_setup_error(&ui, &e);
+                show_setup_error(&ui, &e, false);
                 continue;
             }
         };
@@ -175,7 +188,7 @@ pub async fn control(
         )
         .await;
         // 5. End the session.
-        let message = ending_message(outcome);
+        let ended = ended_screen(outcome);
         let Running {
             session,
             mut player_events,
@@ -186,13 +199,14 @@ pub async fn control(
         if window_closed {
             return;
         }
-        ui.show(Screen::Ended { message });
+        ui.show(ended);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app::client::ports::PlayerError;
     use domain::media::MediaTitle;
 
     fn start(join: Option<&str>) -> Start {
@@ -216,6 +230,32 @@ mod tests {
         };
         assert_eq!(request.title, MediaTitle::parse("My Film").unwrap());
         assert_eq!(request.file, PathBuf::from("/m/My Film.mkv"));
+    }
+
+    #[test]
+    fn ended_screen_says_whether_the_session_failed() {
+        let rows = [
+            (
+                Ok(Ending::PlayerClosed),
+                "The player was closed, so you left the room.",
+                false,
+            ),
+            (Ok(Ending::Interrupted), "You left the room.", false),
+            (
+                Err(SessionError::Player(PlayerError::Exited)),
+                "The session ended: the player has exited",
+                true,
+            ),
+        ];
+        for (outcome, message, failed) in rows {
+            assert_eq!(
+                ended_screen(outcome),
+                Screen::Ended {
+                    message: message.to_owned(),
+                    failed,
+                }
+            );
+        }
     }
 
     #[test]

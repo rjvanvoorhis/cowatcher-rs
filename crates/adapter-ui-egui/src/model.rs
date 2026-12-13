@@ -49,19 +49,95 @@ pub struct SetupForm {
     pub passphrase: String,
 }
 
+/// Which setup field a problem is shown under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupField {
+    Name,
+    Code,
+    File,
+    Server,
+}
+
 /// One thing wrong with the setup form.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SetupProblem {
-    #[error("Name: {0}")]
+    #[error("{}", name_problem(.0))]
     Name(MemberError),
-    #[error("Room code: {0}")]
+    #[error("{}", code_problem(.0))]
     Code(RoomCodeError),
     #[error("Choose the file to watch")]
     NoFile,
     #[error("{} is not a file", .0.display())]
     NotAFile(PathBuf),
-    #[error("Server: enter an address starting with wss:// or ws://")]
+    #[error("Enter an address starting with wss:// or ws://")]
     Server,
+}
+
+fn name_problem(e: &MemberError) -> String {
+    match e {
+        MemberError::EmptyName => "Enter your name".to_owned(),
+        MemberError::NameControlChar => "Your name can't contain control characters".to_owned(),
+        MemberError::NameTooLong { len, max } => {
+            format!("Use at most {max} characters; this has {len}")
+        }
+    }
+}
+
+fn code_problem(e: &RoomCodeError) -> String {
+    match e {
+        RoomCodeError::InvalidChar(c) => format!("{c:?} can't be in a room code"),
+        RoomCodeError::WrongLength { found: 0 } => "Enter the room code".to_owned(),
+        RoomCodeError::WrongLength { found } => {
+            format!(
+                "A room code has {} characters; this has {found}",
+                RoomCode::LEN
+            )
+        }
+    }
+}
+
+impl SetupProblem {
+    /// The field this problem is shown under.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use adapter_ui_egui::{SetupField, SetupProblem};
+    ///
+    /// assert_eq!(SetupProblem::NoFile.field(), SetupField::File);
+    /// assert!(SetupProblem::Server.to_string().starts_with("Enter an address"));
+    /// ```
+    #[must_use]
+    pub fn field(&self) -> SetupField {
+        match self {
+            SetupProblem::Name(_) => SetupField::Name,
+            SetupProblem::Code(_) => SetupField::Code,
+            SetupProblem::NoFile | SetupProblem::NotAFile(_) => SetupField::File,
+            SetupProblem::Server => SetupField::Server,
+        }
+    }
+}
+
+/// The host (and port) of a server address, for the collapsed Connection
+/// row: the text after `://` up to the first `/`. `None` when that is empty.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::server_host;
+///
+/// assert_eq!(server_host("wss://a.ts.net/ws"), Some("a.ts.net"));
+/// assert_eq!(server_host(" ws://127.0.0.1:7878/ws "), Some("127.0.0.1:7878"));
+/// assert_eq!(server_host("a.ts.net"), Some("a.ts.net"));
+/// assert_eq!(server_host("wss://"), None);
+/// assert_eq!(server_host(""), None);
+/// ```
+#[must_use]
+pub fn server_host(server: &str) -> Option<&str> {
+    let server = server.trim();
+    let rest = server.split_once("://").map_or(server, |(_, rest)| rest);
+    let host = rest.split_once('/').map_or(rest, |(host, _)| host);
+    (!host.is_empty()).then_some(host)
 }
 
 impl SetupForm {
@@ -94,7 +170,7 @@ impl SetupForm {
     ///
     /// # Errors
     ///
-    /// Every problem at once ([`SetupProblem`]), so the window can list them all:
+    /// Every problem at once ([`SetupProblem`]), so the window can show each under its field:
     ///
     /// ```
     /// use adapter_ui_egui::{SetupForm, SetupProblem};
@@ -177,22 +253,31 @@ impl SetupForm {
     }
 }
 
+/// Why the last start failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFailure {
+    /// As the session produced it; shown as is.
+    pub message: String,
+    /// Connecting (or the passphrase) failed, so the Connection section opens.
+    pub connecting: bool,
+}
+
 /// What the window shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
-    /// The form; `error` is why the last start failed.
-    Setup { error: Option<String> },
+    /// The form; `failure` is why the last start failed.
+    Setup { failure: Option<StartFailure> },
     /// Connecting and creating or joining.
     Starting,
     /// In a room.
     Room(RoomScreen),
-    /// The session ended.
-    Ended { message: String },
+    /// The session ended; `failed` when it ended in an error.
+    Ended { message: String, failed: bool },
 }
 
 impl Default for Screen {
     fn default() -> Self {
-        Screen::Setup { error: None }
+        Screen::Setup { failure: None }
     }
 }
 
@@ -471,23 +556,58 @@ mod tests {
     }
 
     #[test]
-    fn problems_read_as_sentences() {
-        assert_eq!(SetupProblem::NoFile.to_string(), "Choose the file to watch");
-        assert_eq!(
-            SetupProblem::NotAFile(PathBuf::from("x.mkv")).to_string(),
-            "x.mkv is not a file"
-        );
-        assert!(
-            SetupProblem::Name(MemberError::EmptyName)
-                .to_string()
-                .starts_with("Name: ")
-        );
-        assert!(
-            SetupProblem::Code(RoomCodeError::WrongLength { found: 1 })
-                .to_string()
-                .starts_with("Room code: ")
-        );
-        assert!(SetupProblem::Server.to_string().starts_with("Server: "));
+    fn problems_read_in_the_fields_voice() {
+        let rows: [(SetupProblem, SetupField, &str); 9] = [
+            (
+                SetupProblem::Name(MemberError::EmptyName),
+                SetupField::Name,
+                "Enter your name",
+            ),
+            (
+                SetupProblem::Name(MemberError::NameControlChar),
+                SetupField::Name,
+                "Your name can't contain control characters",
+            ),
+            (
+                SetupProblem::Name(MemberError::NameTooLong { len: 40, max: 32 }),
+                SetupField::Name,
+                "Use at most 32 characters; this has 40",
+            ),
+            (
+                SetupProblem::Code(RoomCodeError::InvalidChar('!')),
+                SetupField::Code,
+                "'!' can't be in a room code",
+            ),
+            (
+                SetupProblem::Code(RoomCodeError::WrongLength { found: 0 }),
+                SetupField::Code,
+                "Enter the room code",
+            ),
+            (
+                SetupProblem::Code(RoomCodeError::WrongLength { found: 3 }),
+                SetupField::Code,
+                "A room code has 6 characters; this has 3",
+            ),
+            (
+                SetupProblem::NoFile,
+                SetupField::File,
+                "Choose the file to watch",
+            ),
+            (
+                SetupProblem::NotAFile(PathBuf::from("x.mkv")),
+                SetupField::File,
+                "x.mkv is not a file",
+            ),
+            (
+                SetupProblem::Server,
+                SetupField::Server,
+                "Enter an address starting with wss:// or ws://",
+            ),
+        ];
+        for (problem, field, text) in rows {
+            assert_eq!(problem.field(), field, "{text}");
+            assert_eq!(problem.to_string(), text);
+        }
     }
 
     fn form_with_server(server: &str) -> SetupForm {

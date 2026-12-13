@@ -50,6 +50,7 @@ fn main() -> anyhow::Result<()> {
             .flatten()
     });
 
+    let connection_open = saved.is_none();
     let mpv = MpvConfig {
         program: mpv_program(exe_dir),
         ..MpvConfig::default()
@@ -63,7 +64,7 @@ fn main() -> anyhow::Result<()> {
     let controller = runtime.spawn(window::control(rx, ui.clone(), mpv, settings_path));
 
     // Blocks until the window closes; `tx` is dropped on return, which ends `control`.
-    let result = adapter_ui_egui::run(ui, tx, settings::initial_form(saved));
+    let result = adapter_ui_egui::run(ui, tx, settings::initial_form(saved), connection_open);
     if let Err(e) = &result {
         tracing::error!("the window failed: {e}");
     }

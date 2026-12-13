@@ -14,8 +14,8 @@ pub mod widgets;
 
 pub use handle::UiHandle;
 pub use model::{
-    ChatLine, MemberRow, RoomScreen, Screen, SetupForm, SetupProblem, Start, UiAction, avatar_slot,
-    clock_text, notice_text,
+    ChatLine, MemberRow, RoomScreen, Screen, SetupField, SetupForm, SetupProblem, Start,
+    StartFailure, UiAction, avatar_slot, clock_text, notice_text, server_host,
 };
 
 use app::App;
@@ -23,7 +23,9 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Opens the window and runs it on this (the main) thread until it is closed.
-/// `form` is what the setup screen starts with.
+/// `form` is what the setup screen starts with; `connection_open` is whether
+/// the setup screen's Connection section starts open (there are no saved
+/// settings).
 ///
 /// # Errors
 ///
@@ -32,6 +34,7 @@ pub fn run(
     handle: UiHandle,
     actions: UnboundedSender<UiAction>,
     form: SetupForm,
+    connection_open: bool,
 ) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -44,6 +47,9 @@ pub fn run(
         "Cowatcher",
         options,
         Some(handle.context()),
-        Box::new(move |_cc| Ok(Box::new(App::new(handle, actions, form)))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(App::new(handle, actions, form, connection_open)))
+        }),
     )
 }

@@ -188,8 +188,16 @@ pub fn paint(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
             pen.fill(&[(14.0, 5.0), (18.0, 5.0), (18.0, 19.0), (14.0, 19.0)]);
         }
         Glyph::Copy => {
-            pen.closed(&[(9.0, 9.0), (20.0, 9.0), (20.0, 20.0), (9.0, 20.0)]);
-            pen.line(&[(15.0, 5.0), (4.0, 5.0), (4.0, 15.0)]);
+            // A clipboard: the board, open at the top where the clip sits.
+            pen.line(&[
+                (9.0, 5.0),
+                (6.0, 5.0),
+                (6.0, 21.0),
+                (18.0, 21.0),
+                (18.0, 5.0),
+                (15.0, 5.0),
+            ]);
+            pen.closed(&[(9.0, 3.0), (15.0, 3.0), (15.0, 7.0), (9.0, 7.0)]);
         }
         Glyph::Check => pen.line(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
         Glyph::Send => {
@@ -197,9 +205,13 @@ pub fn paint(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
             pen.line(&[(7.0, 12.0), (13.0, 12.0)]);
         }
         Glyph::Leave => {
-            pen.line(&[(10.0, 4.0), (4.0, 4.0), (4.0, 20.0), (10.0, 20.0)]);
-            pen.line(&[(10.0, 12.0), (20.0, 12.0)]);
-            pen.line(&[(16.0, 8.0), (20.0, 12.0), (16.0, 16.0)]);
+            // An exit: a door frame, the door swung open with its knob, and
+            // an arrow leading out.
+            pen.closed(&[(3.0, 3.0), (12.0, 3.0), (12.0, 21.0), (3.0, 21.0)]);
+            pen.closed(&[(3.0, 3.0), (8.0, 5.5), (8.0, 22.5), (3.0, 21.0)]);
+            pen.dot(6.5, 13.0, 1.0);
+            pen.line(&[(15.0, 12.0), (22.0, 12.0)]);
+            pen.line(&[(19.0, 9.0), (22.0, 12.0), (19.0, 15.0)]);
         }
         Glyph::File => {
             pen.closed(&[

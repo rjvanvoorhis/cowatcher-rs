@@ -236,6 +236,8 @@ pub const MEMBERS_WIDTH: f32 = 220.0;
 pub const HEADER_HEIGHT: f32 = 48.0;
 /// The composer.
 pub const COMPOSER_MIN_HEIGHT: f32 = 44.0;
+/// The setup card's maximum width.
+pub const SETUP_CARD_WIDTH: f32 = 420.0;
 
 /// Small icon, beside `Small`/`Button` text.
 pub const ICON_SM: f32 = 16.0;

@@ -78,8 +78,7 @@ Every color, size, and space comes from `theme.rs`. Two hard rules:
 
 1. **No raw literal outside `theme.rs`.** Write
    `ui.add_space(theme::SPACE_3)`, never `ui.add_space(12.0)`. Write
-   `palette.danger`, never `Color32::from_rgb(220, 70, 70)` (the current
-   `ERROR_COLOR` in `app.rs` is exactly this anti-pattern). If the scale
+   `palette.danger`, never `Color32::from_rgb(220, 70, 70)`. If the scale
    doesn't have the value you need, use a different step. Don't add a new
    literal.
 2. **One palette, read through a struct.** Colors live in
@@ -226,6 +225,7 @@ than writing `Margin::same(16)` at call sites.
 | `MEMBERS_WIDTH` | 220 | The right member list |
 | `HEADER_HEIGHT` | 48 | The header bar over the chat |
 | `COMPOSER_MIN_HEIGHT` | 44 | The composer |
+| `SETUP_CARD_WIDTH` | 420 | The setup card's maximum width |
 
 ### Radius, elevation, motion
 
@@ -328,9 +328,9 @@ The set the window needs, current and planned:
 | Glyph | Use |
 |---|---|
 | `Play`, `Pause` | Transport (solid, filled, not outlined) |
-| `Copy`, `Check` | Copy the room code; the 1.5 s "copied" confirmation |
+| `Copy`, `Check` | Copy the room code (a clipboard); the 1.5 s "copied" confirmation |
 | `Send` | The composer's send button |
-| `Leave` | Leave the room (a door with an arrow) |
+| `Leave` | Leave the room (an open door with an arrow out) |
 | `File` | Choosing a file, the shared-file card |
 | `Share` | The host's "Share a file" (planned, item 8) |
 | `Stop` | The host's "Stop sharing" (planned, item 8) |
@@ -431,7 +431,8 @@ room at a time. A rail with one icon would be decoration.
 
 A single card on `bg_chat`, `RADIUS_LG`, `SPACE_5` padding, at most 420
 points wide, centered on a `bg_rail` backdrop. This is the login-modal
-look. Top to bottom:
+look. The card is centered both ways, and the backdrop scrolls when the
+window is shorter than the card. Top to bottom:
 1. `Heading`: "Watch together". Under it, one `text_muted` line: "Start a
    room or join one with its code."
 2. `segmented`: **Create a room | Join a room**. It replaces the two radio
@@ -442,7 +443,8 @@ look. Top to bottom:
 5. The file row: `secondary_button` with `File` "Choose file…" and the
    chosen name, or "or drop a file here" in `text_subtle`. *(When item 8
    ships, the file leaves the setup card: you pick it after joining.)*
-6. A **Connection** disclosure (`ChevronRight`/`ChevronDown`) holding
+6. A **Connection** disclosure, a `ghost_button` with the chevron
+   (`ChevronRight`/`ChevronDown`), holding
    `field` "SERVER" (monospace) and `field` "PASSPHRASE" (masked):
    - It starts **collapsed** when saved settings exist (plan 021).
    - It starts **open** when there are none, or when the last start failed
@@ -453,10 +455,11 @@ look. Top to bottom:
 7. `primary_button`, full width: "Create room" or "Join room". While
    starting it reads "Connecting…" with a spinner, and is disabled.
 
+A `Server` problem opens the disclosure, or its error would be hidden.
 A failed start shows a `banner` (Danger) at the top of the card, with the
 error text as the session produced it. A form problem shows under its own
-field in `danger` `Small` text, never in a list at the bottom. Today's
-`SetupProblem` list can map each problem to its field.
+field in `danger` `Small` text, never in a list at the bottom.
+`SetupProblem::field()` maps each problem to its field.
 
 ### Buttons
 
@@ -703,7 +706,7 @@ places.** Add a row before inventing a status.
 | Playback | playing / paused | — | `Pause` / `Play` button | — | Now-playing card |
 | Request | `Rejected` | Danger | `Warning` | The server refused: *reason* | Toast |
 | Request | `NotConnected` | Warning | `Offline` | Not connected; that wasn't sent | Toast |
-| Session | ended normally | Info | — | the ending message | Setup banner |
+| Session | ended normally | Info | `Leave` | the ending message | Setup banner |
 | Session | ended in error | Danger | `Warning` | The session ended: *error* | Setup banner |
 | Start | failed | Danger | `Warning` | the error, as produced | Setup banner |
 
@@ -715,8 +718,7 @@ Tones are chosen by what a state **means**, never by how it should look:
 - **Danger:** actually failed, or destructive.
 
 **A file mismatch is Warning, not Danger.** Nothing is broken: the session
-is protecting you by holding your player paused. Today's window draws it
-in `ERROR_COLOR`, and that changes. **Reconnecting is Warning**, because
+is protecting you by holding your player paused. **Reconnecting is Warning**, because
 the client is handling it.
 
 ---
@@ -758,13 +760,15 @@ the client is handling it.
   and a label.
 - **Hit targets** are 32×32 at least (`CONTROL_HEIGHT`).
 - **Keyboard:** Tab reaches every control in reading order. Enter in the
-  composer sends, and Enter in the last setup field starts.
+  composer sends, and Enter in any setup field starts.
 
 ---
 
 ## 9. Anti-patterns
 
-Each of these is in the window today (plan 020's first version):
+These were in plan 020's window. Plan 023 removed `ERROR_COLOR`, the
+radio buttons, the disabled code field, the problem list and the OS-theme
+row; the rest go in step 3:
 
 | Don't | Do |
 |---|---|
@@ -826,7 +830,7 @@ checked by eye in the example.
 
 ## 11. Migration status
 
-**Step 1 done (plan 022).** The window from plan 020 predates this guide (see §9).
+**Steps 1 and 2 done (plans 022, 023).** The window from plan 020 predates this guide (see §9).
 The foundation goes first, so that Roadmap item 8's new screens (a room
 without media, sharing, the player opened and closed) are built on it
 rather than restyled later:

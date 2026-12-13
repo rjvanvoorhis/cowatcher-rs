@@ -339,7 +339,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room`; reconnects and rejoins on transport loss (`Timing`, `connect_with`) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
-| `adapter-ui-egui` (the window: setup, room, members, chat, playback; a driving adapter; `UiHandle` + `UiAction` + `Screen`) | client | [done] first version (plan 020); theme, glyphs, and widgets per `docs/ui-styleguide.md` (plan 022), not yet used by the screens |
+| `adapter-ui-egui` (the window: setup, room, members, chat, playback; a driving adapter; `UiHandle` + `UiAction` + `Screen`) | client | [done] first version (plan 020); theme, glyphs, and widgets per `docs/ui-styleguide.md` (plan 022); the setup screen uses them (plan 023), the room screen not yet |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
 | `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, the window's settings file, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [done]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
@@ -939,6 +939,21 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
     (`select_media(None)`). Everyone's player closes and everyone goes
     back to chat.
 
+- **Emoji in chat: `:` shortcodes and a picker grid** (user decisions,
+  2026-12-13).
+  - Typing `:` and at least two letters opens a popup over the composer
+    with up to 8 matches. Shortcodes that start with the query rank
+    first, then those that contain it. ↑/↓ moves, Tab or Enter inserts,
+    Esc dismisses. While the popup is open, Enter picks rather than
+    sends. A complete `:name:` converts without the popup.
+  - A smiley button on the composer opens a small grid of frequent
+    emoji.
+  - The names come from the `emojis` crate (GitHub/Slack shortcodes), a
+    new external dependency of `adapter-ui-egui` only.
+  - The emoji character itself is inserted, so chat stays plain text on
+    the wire and in mpv's overlay. The matching is a pure function in
+    `adapter-ui-egui`'s model, not `domain`: it is a window concern.
+
 ## Open questions
 
 1. ~~Media player~~ Answered: mpv in its own window, driven over JSON IPC
@@ -968,3 +983,10 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
    Windows dev machine, those tests fail instead of skipping. Plan 013 left
    this out of scope. Options: a per-platform test path helper, or skipping
    the tests on Windows.
+11. **Markdown in chat** (raised 2026-12-13; the emoji half is decided,
+   see Decisions). Chat stays plain text on the wire: markdown is
+   rendering only. Open:
+   - which subset (bold, italic, inline code, code blocks, links?);
+   - rendering with a new adapter dependency (`egui_commonmark`) or a
+     small parser into a `LayoutJob`;
+   - what mpv's `show-text` overlay shows (raw text or stripped markup).
