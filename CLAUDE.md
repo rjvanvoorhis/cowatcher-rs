@@ -64,12 +64,9 @@ Rules, enforced by `scripts/check-deps.py` (run via `/check`):
   `adapter-<name>`.
 - Wiring happens only in `bin-*`. No DI container; construct by hand.
 
-Built: `domain` (rooms, members, media, chat, playback), `app` (server side:
-`CreateRoom`, `LeaveRoom`, ports, in-memory store), `protocol` (v1),
-`adapter-ws-server` (axum WebSocket at `/ws`), `bin-server` (`cowatcher-server
-[--bind ADDR]`, also `COWATCHER_BIND`; default `127.0.0.1:7878`). Not built:
-anything on the client side. See the crate layout in `docs/architecture.md`.
-Start with fewer crates and split when dependencies diverge.
+What is built and what comes next: the Crate layout and Roadmap sections
+of `docs/architecture.md`. Start with fewer crates and split when
+dependencies diverge.
 
 ## Setup
 
