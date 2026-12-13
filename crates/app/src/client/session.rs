@@ -599,6 +599,80 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
         self.offset
     }
 
+    /// The room's position now, by the local clock and the offset estimate:
+    /// what the window shows. `None` without an active item or before the
+    /// first pong.
+    ///
+    /// Local now plus the offset is server now; the active item's playback
+    /// state gives the position at that instant.
+    ///
+    /// ```
+    /// use app::client::ports::ServerEvent;
+    /// use app::client::session::{ClientInput, ClientSession, JoinRequest};
+    /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::playback::PlaybackState;
+    /// use domain::room::{ActiveMedia, Revision};
+    /// use domain::time::{LocalInstant, Millis, ServerInstant};
+    /// use domain::view::RoomViewParts;
+    /// use std::sync::Arc;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let film = MediaFingerprint::parse("film")?;
+    /// let item = MediaItem::new(film.clone(), MediaTitle::parse("Film")?, Millis(5_400_000))?;
+    /// let bo = DisplayName::parse("Bo")?;
+    /// let playing = PlaybackState::playing(Millis(0), ServerInstant(50_000), Millis(5_400_000))?;
+    /// let gateway = FakeGateway::new(Ok(RoomViewParts {
+    ///     disconnected: vec![],
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(2),
+    ///     host: MemberId(1),
+    ///     revision: Revision(4),
+    ///     members: vec![
+    ///         Member { id: MemberId(1), name: DisplayName::parse("Ana")? },
+    ///         Member { id: MemberId(2), name: bo.clone() },
+    ///     ],
+    ///     media: vec![item],
+    ///     active: Some(ActiveMedia::new(film.clone(), playing)),
+    ///     chat: vec![],
+    /// }));
+    /// let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
+    /// let mut session = ClientSession::join(
+    ///     gateway,
+    ///     Arc::new(FakePlayer::new(Millis(5_400_000))),
+    ///     clock.clone(),
+    ///     FixedFingerprinter::new(film),
+    ///     JoinRequest { code: RoomCode::parse("K7Q2XM")?, name: bo, file: "film.mkv".into() },
+    /// )
+    /// .await?;
+    ///
+    /// // No pong yet, so no offset and no position.
+    /// assert_eq!(session.room_position(), None);
+    ///
+    /// // A pong sent at local 1_000, answered at server 50_000: offset 49_000.
+    /// let pong = ServerEvent::Pong { sent: LocalInstant(1_000), server: ServerInstant(50_000) };
+    /// session.handle(ClientInput::Server(pong)).await?;
+    ///
+    /// // Ten seconds later (local 11_000 is server 60_000), the room is at 10_000.
+    /// clock.set(LocalInstant(11_000));
+    /// assert_eq!(session.room_position(), Some(Millis(10_000)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn room_position(&self) -> Option<Millis> {
+        let offset = self.offset?;
+        let active = self.view.active()?;
+        Some(
+            active
+                .playback()
+                .position_at(offset.to_server(self.clock.now())),
+        )
+    }
+
     /// The loaded file's fingerprint.
     #[must_use]
     pub fn local_media(&self) -> &MediaFingerprint {

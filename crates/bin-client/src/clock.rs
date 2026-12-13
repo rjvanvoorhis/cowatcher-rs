@@ -12,10 +12,17 @@ pub struct MonotonicLocalClock {
 }
 
 impl MonotonicLocalClock {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             start: Instant::now(),
         }
+    }
+}
+
+impl Default for MonotonicLocalClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

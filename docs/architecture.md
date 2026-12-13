@@ -323,7 +323,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
+| `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [next]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -626,6 +626,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   server events, player events, UI requests, and a timer tick with one
   `tokio::select!` per loop iteration and calls `handle` with it (see the
   plan 009 decision below).
+  The UI reads `room_position()` too: the room's position now, from the
+  active item's playback state, the offset, and the local clock (the same
+  arithmetic drift correction uses).
 - **In-room client requests return once queued and are answered later**
   (user decision, plan 006). Only creating and joining a room wait for the
   reply. `accepted`, `error`, and `time_pong` come back as inputs, so the
@@ -780,6 +783,10 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   `Disconnected` is treated as `Disconnected`. Any `PlayerError::Exited`
   ends the session normally (window closed), so a closed window and Ctrl-C
   both exit 0, and a lost connection exits 1.
+  Since plan 019 the loop takes `ClientInput`s from any front end (stdin
+  lines parsed in the terminal binary, or the window) and calls
+  `after(&session, notice)` after each handled input, so each front end
+  renders in its own way.
 - **mpv starts before the join** (plan 009). `ClientSession::join` takes
   the player, so `bin-client` starts mpv before joining, and a room code
   that parses but doesn't exist briefly opens and closes the mpv window. A

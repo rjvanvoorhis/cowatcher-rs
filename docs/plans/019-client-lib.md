@@ -250,3 +250,25 @@ report; don't edit the script.
   their functions.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 2 round-trips, about 91k
+  tokens in total, 23 tool uses, about 12.5 minutes.
+- **Verification (Opus):** read `start`, the event loop's `after` call,
+  and the terminal `main` against the plan.
+  - `start` waits for mpv to exit when create or join fails.
+  - `after(&*session, notice)` runs after each handled input.
+  - The terminal flow is preserved.
+  - There is no new `#[allow]` or `#[expect]`, and nothing outside "Files
+    to touch" changed.
+- **Round-trip 2:** moving the parsing into the stdin thread had dropped
+  the tests for empty and over-long chat lines. The implementer extracted
+  `chat_input(line)` in `main.rs` and added 3 tests.
+- **Deviations, accepted:**
+  - `#[must_use]`, `Default` and `# Errors` docs were added because the
+    modules are now `pub` in a library (pedantic clippy).
+  - The `MpvConfig` is built before connecting; this has no visible
+    effect.
+- **Checks (re-run here):** `scripts/check.sh` passes 4/4, with 408 tests.
+- **Not checked:** running the terminal binary against a real server and
+  mpv (there is no mpv here). Its behavior rests on reading the code and on
+  the tests.
