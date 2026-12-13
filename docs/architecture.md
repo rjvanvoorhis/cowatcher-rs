@@ -577,6 +577,24 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   executable per platform with no runtime to install. Embedding the video in
   the app window (mpv's `--wid` or libmpv) is deferred: much more platform
   work for little gain with two users.
+- **The window's shape** (user decisions, plans 018-019).
+  - **One binary, window by default.** `cowatcher-client` with no
+    `--name`/`--file` opens the window (double-click). With them it runs
+    the terminal mode as before.
+  - **Picking the file:** a "Choose file…" button with the native dialog
+    (the `rfd` crate), and dropping a file on the window.
+  - **The first version shows:**
+    - Join or create.
+    - Members, with who is connected and who is host.
+    - Chat.
+    - A status line: connected or reconnecting, the room code with a copy
+      button, and file-mismatch warnings.
+    - Play/pause buttons and the room's position.
+  - **Chat is also drawn over the video** with mpv's `show-text`, so it is
+    visible in fullscreen.
+  - **On Windows the window mode opens no console.** It logs to a file
+    next to the `.exe`, so problems can be sent to the owner. The terminal
+    mode logs to the terminal.
 - **Client targets: Linux and Windows** (user decision). Windows builds come
   from either host (plan 014): cross-compiled with MinGW on Linux or built
   natively with MSVC on Windows, and packaged as a zip with `mpv.exe`.
