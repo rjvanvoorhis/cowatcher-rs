@@ -2,8 +2,9 @@
 
 Status key: **[done]** implemented, **[next]** planned for the first pass,
 **[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004). The client's sync logic
-(plan 005) and its `app` layer (plan 006: ports, `ClientSession`, fakes)
-exist, but no client adapter or binary yet; the
+(plan 005), its `app` layer (plan 006: ports, `ClientSession`, fakes), and
+its WebSocket adapter (plan 007, with a two-clients end-to-end test) exist,
+but no player adapter or client binary yet; the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
