@@ -60,6 +60,12 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    The Windows build itself is done (plans 013, 014):
    `scripts/check-windows.sh` builds the client on Linux or Windows; the zip
    is still to do.
+7. **Reconnecting** (open question 6, answered; see Decisions). Plan 015:
+   domain (seats with a reconnect token and connected/disconnected
+   presence, auto-pause, grace expiry) and the server use cases. Plan 016:
+   protocol v2 on both sides (rejoin, leave, presence broadcasts) and the
+   server adapter's wiring (disconnect on drop, the expiry timer, an idle
+   timeout). Plan 017: the client rejoins automatically.
 
 ## Behaviors
 
@@ -396,8 +402,24 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **A room closes when its last member leaves**, with no grace period. The
   domain reports `Departure::LastMember` without emptying the room (a room is
   never memberless), and `LeaveRoom` deletes it through
-  `AfterUpdate::Delete` in the same atomic update. Reconnecting is still open
-  (question 6).
+  `AfterUpdate::Delete` in the same atomic update. A *dropped* connection is
+  not a leave (next decision).
+- **Reconnecting: a dropped member keeps their seat** (user decisions,
+  answering open question 6; built in plans 015-017).
+  - **Identity by reconnect token.** The server gives each member a random
+    token when they create or join. A rejoin sends code, member id, and
+    token. A name alone never reclaims a seat.
+  - **Grace period: 2 minutes.** A dropped member stays in the room as
+    disconnected. If they haven't rejoined after 2 minutes, it counts as a
+    normal leave (host handover; a room whose last member expires closes).
+    The host stays host while disconnected.
+  - **The room auto-pauses** when a member drops while it is playing.
+    Nothing resumes it automatically; anyone presses play once everyone is
+    back. A deliberate leave does not pause.
+  - **Others see who is disconnected** (a per-member connected flag in the
+    room, broadcast when it changes).
+  - **A deliberate exit is an explicit `leave_room`**, so quitting leaves
+    at once rather than holding the seat and pausing the room.
 - **Chat keeps the last 500 messages in memory** (user decision), with
   sequence numbers that keep counting after old ones drop off.
 - **`RoomRepository::update` takes a closure** that returns its result plus
@@ -717,10 +739,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 5. ~~Fingerprint~~ Answered: copies are byte-identical, so the check is
    strict, with size plus a hash of sampled chunks, checked against the
    active item when a session starts and whenever it changes (see Decisions).
-6. **Reconnecting** (raised in priority: the link to New Zealand will drop
-   now and then). An empty room now closes immediately. Should a dropped
-   client be able to rejoin as the same member (a reconnect token, and a grace
-   period before a room with only disconnected members closes)?
+6. ~~Reconnecting~~ Answered: a dropped member keeps their seat for a
+   grace period and rejoins with a reconnect token; the room auto-pauses
+   and shows them as disconnected (see Decisions).
 7. **Waiting for everyone.** Should play wait until every member has loaded the
    media / buffered (a "ready" barrier), or start immediately?
 8. ~~Chat history~~ Answered: the last 500 messages, in memory.
