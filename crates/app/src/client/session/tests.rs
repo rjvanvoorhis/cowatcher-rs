@@ -586,6 +586,18 @@ async fn uf_failed_overlay_does_not_end_the_session() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn ug_markup_is_stripped_over_the_video() -> TestResult {
+    let mut fx = synced().await?;
+    let input = ClientInput::Server(ServerEvent::Chat(chat_from(1, "Ana", "**hi** `x`")?));
+    fx.session.handle(input).await?;
+    assert_eq!(
+        fx.player.shown(),
+        vec![("Ana: hi x".to_owned(), CHAT_OVERLAY)]
+    );
+    Ok(())
+}
+
 async fn lost(fx: &mut Fx) -> TestResult {
     let notice = fx
         .session

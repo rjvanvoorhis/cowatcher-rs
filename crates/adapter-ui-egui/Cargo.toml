@@ -9,9 +9,13 @@ license.workspace = true
 app.workspace = true
 domain.workspace = true
 eframe.workspace = true
+emojis.workspace = true
 rfd.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+egui_kittest.workspace = true
 
 [lints]
 workspace = true

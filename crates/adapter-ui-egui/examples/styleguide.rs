@@ -13,6 +13,8 @@ use eframe::egui::{self, Frame, RichText, Sense, TextStyle, Ui, Vec2};
 const SWATCH: Vec2 = Vec2::new(40.0, 24.0);
 /// Example-only: the size of a radius demo rect.
 const RADIUS_DEMO: Vec2 = Vec2::new(64.0, 40.0);
+/// Example-only: the columns of the emoji grid.
+const EMOJI_COLUMNS: usize = 8;
 /// Example-only: the height of a spacing bar.
 const BAR_HEIGHT: f32 = 8.0;
 
@@ -250,6 +252,47 @@ impl Styleguide {
                     let _ = widgets::primary_button(ui, None, "Share a file");
                 },
             );
+        });
+        Self::conversation(ui);
+    }
+
+    /// Message groups, system rows, and emoji.
+    fn conversation(ui: &mut Ui) {
+        section(ui, "Message groups", |ui| {
+            widgets::message_group(ui, "Ana", &["hi! ready?", "got my popcorn"]);
+            ui.add_space(theme::SPACE_4);
+            widgets::message_group(ui, "Bo", &["yes"]);
+        });
+        section(ui, "Emoji", |ui| {
+            let frequent = adapter_ui_egui::frequent_emoji();
+            egui::Grid::new("emoji_grid").show(ui, |ui| {
+                for row in frequent.chunks(EMOJI_COLUMNS) {
+                    for emoji in row {
+                        ui.label(RichText::new(*emoji).text_style(TextStyle::Body));
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(theme::SPACE_2);
+            for m in adapter_ui_egui::emoji_suggestions(":sm") {
+                ui.label(format!("{}  :{}:", m.emoji, m.shortcode));
+            }
+        });
+        section(ui, "Markdown", |ui| {
+            let _ = widgets::message_text(
+                ui,
+                "**bold**, *italic*, `code`, ~~gone~~ and https://example.com",
+            );
+        });
+        section(ui, "System rows", |ui| {
+            for (glyph, text) in [
+                (Glyph::Users, "Bo joined"),
+                (Glyph::Leave, "Bo left"),
+                (Glyph::Offline, "Bo lost connection"),
+                (Glyph::Check, "Bo is back"),
+            ] {
+                widgets::system_row(ui, glyph, text);
+            }
         });
     }
 

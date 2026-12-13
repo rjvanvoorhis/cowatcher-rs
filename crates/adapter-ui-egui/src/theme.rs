@@ -238,6 +238,20 @@ pub const HEADER_HEIGHT: f32 = 48.0;
 pub const COMPOSER_MIN_HEIGHT: f32 = 44.0;
 /// The setup card's maximum width.
 pub const SETUP_CARD_WIDTH: f32 = 420.0;
+/// The user panel at the sidebar's foot.
+pub const USER_PANEL_HEIGHT: f32 = 52.0;
+/// A member list row.
+pub const MEMBER_ROW_HEIGHT: f32 = 44.0;
+/// The now-playing progress line.
+pub const PROGRESS_HEIGHT: f32 = 4.0;
+/// Below this window width the member list hides behind a toggle.
+pub const MEMBERS_BREAKPOINT: f32 = 900.0;
+/// The window's default inner size.
+pub const WINDOW_SIZE: [f32; 2] = [1000.0, 640.0];
+/// The window's minimum inner size.
+pub const WINDOW_MIN_SIZE: [f32; 2] = [720.0, 480.0];
+/// The emoji popup's height cap: `EMOJI_SUGGESTIONS` rows, unscrolled.
+pub const COMPLETION_MAX_HEIGHT: f32 = 340.0;
 
 /// Small icon, beside `Small`/`Button` text.
 pub const ICON_SM: f32 = 16.0;

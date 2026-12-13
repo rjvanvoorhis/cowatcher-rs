@@ -40,11 +40,13 @@ pub enum Glyph {
     ChevronDown,
     /// A disclosure, closed.
     ChevronRight,
+    /// Insert an emoji.
+    Smiley,
 }
 
 impl Glyph {
     /// Every glyph, for the styleguide example.
-    pub const ALL: [Glyph; 14] = [
+    pub const ALL: [Glyph; 15] = [
         Glyph::Play,
         Glyph::Pause,
         Glyph::Copy,
@@ -59,6 +61,7 @@ impl Glyph {
         Glyph::Offline,
         Glyph::ChevronDown,
         Glyph::ChevronRight,
+        Glyph::Smiley,
     ];
 }
 
@@ -258,5 +261,11 @@ pub fn paint(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) {
         }
         Glyph::ChevronDown => pen.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
         Glyph::ChevronRight => pen.line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]),
+        Glyph::Smiley => {
+            pen.ring(12.0, 12.0, 9.0);
+            pen.dot(9.0, 10.0, 1.25);
+            pen.dot(15.0, 10.0, 1.25);
+            pen.arc(12.0, 12.0, 5.0, 30.0, 150.0);
+        }
     }
 }

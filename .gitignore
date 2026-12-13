@@ -26,3 +26,8 @@ __pycache__/
 Thumbs.db
 desktop.ini
 inbox/
+
+# egui_kittest snapshot test artifacts (the references are tracked).
+crates/*/tests/snapshots/*.new.png
+crates/*/tests/snapshots/*.diff.png
+crates/*/tests/snapshots/*.old.png

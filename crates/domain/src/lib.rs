@@ -8,6 +8,7 @@ pub mod clock;
 pub mod drift;
 pub mod echo;
 pub mod ids;
+pub mod markup;
 pub mod media;
 pub mod member;
 pub mod pending;

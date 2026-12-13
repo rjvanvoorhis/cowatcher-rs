@@ -3,11 +3,12 @@
 //! tested without a window.
 
 use app::client::session::{ClientInput, Notice};
-use domain::ids::{RoomCode, RoomCodeError};
+use domain::chat::{ChatSeq, ChatText};
+use domain::ids::{MemberId, RoomCode, RoomCodeError};
 use domain::media::MediaItem;
-use domain::member::{DisplayName, MemberError};
+use domain::member::{DisplayName, Member, MemberError};
 use domain::playback::Phase;
-use domain::time::Millis;
+use domain::time::{Millis, ServerInstant};
 use domain::view::RoomView;
 use std::path::{Path, PathBuf};
 
@@ -299,8 +300,10 @@ pub struct RoomScreen {
     pub title: Option<String>,
     /// An active item exists and isn't the local file.
     pub mismatch: bool,
-    /// The latest notice's text.
-    pub status: Option<String>,
+    /// System rows (joins, drops, ...), oldest first.
+    pub rows: Vec<SystemRow>,
+    /// Transient messages, oldest first.
+    pub toasts: Vec<Toast>,
 }
 
 /// One row of the members list.
@@ -315,8 +318,304 @@ pub struct MemberRow {
 /// One line of chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLine {
+    pub seq: ChatSeq,
+    pub author: MemberId,
     pub name: String,
     pub text: String,
+    pub sent_at: ServerInstant,
+}
+
+/// Something that happened in the room, shown inline in the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemRow {
+    /// The newest chat message when it happened; `None` = before all chat.
+    pub after: Option<ChatSeq>,
+    pub kind: SystemKind,
+}
+
+/// What a system row says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemKind {
+    Joined(String),
+    Left(String),
+    Dropped(String),
+    Back(String),
+    /// This client's connection came back.
+    Rejoined,
+}
+
+impl SystemKind {
+    /// The row's text (style guide §6).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use adapter_ui_egui::SystemKind;
+    ///
+    /// assert_eq!(SystemKind::Joined("Ana".into()).text(), "Ana joined");
+    /// assert_eq!(SystemKind::Left("Ana".into()).text(), "Ana left");
+    /// assert_eq!(SystemKind::Dropped("Ana".into()).text(), "Ana lost connection");
+    /// assert_eq!(SystemKind::Back("Ana".into()).text(), "Ana is back");
+    /// assert_eq!(SystemKind::Rejoined.text(), "You're back");
+    /// ```
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            SystemKind::Joined(name) => format!("{name} joined"),
+            SystemKind::Left(name) => format!("{name} left"),
+            SystemKind::Dropped(name) => format!("{name} lost connection"),
+            SystemKind::Back(name) => format!("{name} is back"),
+            SystemKind::Rejoined => "You're back".to_owned(),
+        }
+    }
+}
+
+/// A transient message, shown floating above the composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+}
+
+/// What a toast says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastKind {
+    Rejected(String),
+    NotConnected,
+}
+
+impl ToastKind {
+    /// The toast's text (style guide §6).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use adapter_ui_egui::ToastKind;
+    ///
+    /// assert_eq!(
+    ///     ToastKind::Rejected("not the host".into()).text(),
+    ///     "The server refused: not the host"
+    /// );
+    /// assert_eq!(ToastKind::NotConnected.text(), "Not connected; that wasn't sent");
+    /// ```
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            ToastKind::Rejected(reason) => format!("The server refused: {reason}"),
+            ToastKind::NotConnected => "Not connected; that wasn't sent".to_owned(),
+        }
+    }
+}
+
+/// The most system rows kept.
+const MAX_ROWS: usize = 500;
+/// The most toasts kept.
+const MAX_TOASTS: usize = 10;
+
+/// The window's record of what happened in the room, built up from notices.
+#[derive(Debug, Clone, Default)]
+pub struct RoomLog {
+    rows: Vec<SystemRow>,
+    toasts: Vec<Toast>,
+    next_toast: u64,
+    members: Vec<Member>,
+}
+
+impl RoomLog {
+    /// Starts from the room as it is: no rows for the members already there.
+    #[must_use]
+    pub fn new(view: &RoomView) -> Self {
+        RoomLog {
+            members: view.members().to_vec(),
+            ..RoomLog::default()
+        }
+    }
+
+    /// Records `notice` (if any), then the members who joined or left since
+    /// the last call.
+    pub fn record(&mut self, notice: Option<&Notice>, view: &RoomView) {
+        let anchor = view.chat().last().map(|message| message.seq);
+        let row = |log: &mut RoomLog, kind| {
+            log.rows.push(SystemRow {
+                after: anchor,
+                kind,
+            });
+        };
+        match notice {
+            Some(Notice::MemberDropped { member }) => {
+                row(self, SystemKind::Dropped(member.name.to_string()));
+            }
+            Some(Notice::MemberBack { member }) => {
+                row(self, SystemKind::Back(member.name.to_string()));
+            }
+            Some(Notice::Rejoined) => row(self, SystemKind::Rejoined),
+            Some(Notice::Rejected(rejection)) => {
+                self.push_toast(ToastKind::Rejected(rejection.message.clone()));
+            }
+            Some(Notice::NotConnected) => self.push_toast(ToastKind::NotConnected),
+            _ => {}
+        }
+        let now = view.members();
+        for member in now {
+            if !self.members.iter().any(|old| old.id == member.id) {
+                row(self, SystemKind::Joined(member.name.to_string()));
+            }
+        }
+        let gone: Vec<String> = self
+            .members
+            .iter()
+            .filter(|old| !now.iter().any(|member| member.id == old.id))
+            .map(|old| old.name.to_string())
+            .collect();
+        for name in gone {
+            row(self, SystemKind::Left(name));
+        }
+        self.members = now.to_vec();
+        if self.rows.len() > MAX_ROWS {
+            let excess = self.rows.len() - MAX_ROWS;
+            self.rows.drain(..excess);
+        }
+    }
+
+    fn push_toast(&mut self, kind: ToastKind) {
+        self.toasts.push(Toast {
+            id: self.next_toast,
+            kind,
+        });
+        self.next_toast += 1;
+        if self.toasts.len() > MAX_TOASTS {
+            let excess = self.toasts.len() - MAX_TOASTS;
+            self.toasts.drain(..excess);
+        }
+    }
+
+    /// The system rows, oldest first.
+    #[must_use]
+    pub fn rows(&self) -> &[SystemRow] {
+        &self.rows
+    }
+
+    /// The toasts, oldest first.
+    #[must_use]
+    pub fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+}
+
+/// Consecutive messages within this gap by one author share a header.
+pub const GROUP_GAP: Millis = Millis(300_000);
+
+/// One entry of the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineEntry<'a> {
+    /// One author's consecutive messages.
+    Group { name: &'a str, lines: Vec<&'a str> },
+    /// Something that happened.
+    System(&'a SystemRow),
+}
+
+/// Chat and system rows in arrival order, with messages grouped.
+///
+/// A row goes after the last message whose `seq` is at most the row's
+/// `after`; a row anchored before all chat goes first. A system row always
+/// breaks a group.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::{SystemKind, SystemRow, TimelineEntry, timeline};
+///
+/// let rows = [SystemRow { after: None, kind: SystemKind::Rejoined }];
+/// assert_eq!(timeline(&[], &rows), vec![TimelineEntry::System(&rows[0])]);
+/// ```
+#[must_use]
+pub fn timeline<'a>(chat: &'a [ChatLine], rows: &'a [SystemRow]) -> Vec<TimelineEntry<'a>> {
+    let mut entries: Vec<TimelineEntry<'a>> = Vec::new();
+    let mut pending = rows.iter().peekable();
+    let mut previous: Option<&ChatLine> = None;
+    let mut system_since_previous = false;
+    let mut push_rows =
+        |entries: &mut Vec<TimelineEntry<'a>>, upto: Option<ChatSeq>, all: bool| -> bool {
+            let mut any = false;
+            while let Some(row) = pending.peek() {
+                let due = all || row.after.is_none_or(|after| Some(after) < upto);
+                if !due {
+                    break;
+                }
+                entries.push(TimelineEntry::System(row));
+                pending.next();
+                any = true;
+            }
+            any
+        };
+    for line in chat {
+        // Rows anchored before this message (after < line.seq) come first.
+        if push_rows(&mut entries, Some(line.seq), false) {
+            system_since_previous = true;
+        }
+        let joins = !system_since_previous
+            && previous.is_some_and(|prev| {
+                prev.author == line.author
+                    && line.sent_at.saturating_since(prev.sent_at) <= GROUP_GAP
+            });
+        match entries.last_mut() {
+            Some(TimelineEntry::Group { lines, .. }) if joins => lines.push(&line.text),
+            _ => entries.push(TimelineEntry::Group {
+                name: &line.name,
+                lines: vec![&line.text],
+            }),
+        }
+        previous = Some(line);
+        system_since_previous = false;
+    }
+    push_rows(&mut entries, None, true);
+    entries
+}
+
+/// How far through `duration` the `position` is, in thousandths, at most 1000;
+/// 0 when `duration` is 0.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::progress_permille;
+/// use domain::time::Millis;
+///
+/// assert_eq!(progress_permille(Millis(0), Millis(100)), 0);
+/// assert_eq!(progress_permille(Millis(50), Millis(100)), 500);
+/// assert_eq!(progress_permille(Millis(1), Millis(3)), 333);
+/// assert_eq!(progress_permille(Millis(150), Millis(100)), 1000);
+/// assert_eq!(progress_permille(Millis(5), Millis(0)), 0);
+/// ```
+#[must_use]
+pub fn progress_permille(position: Millis, duration: Millis) -> u16 {
+    if duration.0 == 0 {
+        return 0;
+    }
+    let permille = u128::from(position.0) * 1000 / u128::from(duration.0);
+    u16::try_from(permille.min(1000)).unwrap_or(1000)
+}
+
+/// The draft length past which the composer counts down.
+const COUNTDOWN_FROM: usize = 1_800;
+
+/// How many characters the draft may still grow by, once it is long enough to
+/// matter (more than 1 800 characters); `None` before that.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::chars_left;
+///
+/// assert_eq!(chars_left(&"a".repeat(1_800)), None);
+/// assert_eq!(chars_left(&"a".repeat(1_801)), Some(199));
+/// assert_eq!(chars_left(&"a".repeat(2_000)), Some(0));
+/// assert_eq!(chars_left(&"a".repeat(2_005)), Some(0));
+/// ```
+#[must_use]
+pub fn chars_left(draft: &str) -> Option<usize> {
+    let n = draft.chars().count();
+    (n > COUNTDOWN_FROM).then(|| ChatText::MAX_CHARS.saturating_sub(n))
 }
 
 impl RoomScreen {
@@ -328,7 +627,7 @@ impl RoomScreen {
         online: bool,
         position: Option<Millis>,
         active_is_local: bool,
-        status: Option<String>,
+        log: &RoomLog,
     ) -> RoomScreen {
         let members = view
             .members()
@@ -344,8 +643,11 @@ impl RoomScreen {
             .chat()
             .iter()
             .map(|message| ChatLine {
+                seq: message.seq,
+                author: message.author,
                 name: message.author_name.to_string(),
                 text: message.text.as_str().to_owned(),
+                sent_at: message.sent_at,
             })
             .collect();
         let active = view.active();
@@ -365,35 +667,165 @@ impl RoomScreen {
             duration: item.map(MediaItem::duration),
             title: item.map(|item| item.title().to_string()),
             mismatch: active.is_some() && !active_is_local,
-            status,
+            rows: log.rows().to_vec(),
+            toasts: log.toasts().to_vec(),
         }
     }
 }
 
-/// The status-line text for a notice; `None` for chat, which the chat list shows.
+/// The most suggestions the `:` popup shows.
+pub const EMOJI_SUGGESTIONS: usize = 8;
+
+/// The picker grid's emoji, as shortcodes, in grid order (3 rows of 8).
+pub const FREQUENT_EMOJI: [&str; 24] = [
+    "joy",
+    "rofl",
+    "heart_eyes",
+    "smile",
+    "wink",
+    "thinking",
+    "sob",
+    "scream",
+    "+1",
+    "-1",
+    "clap",
+    "pray",
+    "wave",
+    "eyes",
+    "fire",
+    "100",
+    "heart",
+    "tada",
+    "popcorn",
+    "skull",
+    "sweat_smile",
+    "grimacing",
+    "sleeping",
+    "partying_face",
+];
+
+/// One suggestion in the `:` popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmojiMatch {
+    pub emoji: &'static str,
+    pub shortcode: &'static str,
+}
+
+/// Whether `c` may appear in a shortcode.
+fn is_shortcode_char(c: char) -> bool {
+    matches!(c, 'a'..='z' | '0'..='9' | '_' | '+' | '-')
+}
+
+/// Suggestions for the word at the cursor: `:` then at least two shortcode
+/// characters (`a-z 0-9 _ + -`, case ignored). Exact shortcodes first, then
+/// prefixes, then substrings, each in `emojis::iter()` order; one entry per
+/// emoji (its first matching shortcode); at most [`EMOJI_SUGGESTIONS`].
 ///
 /// # Examples
 ///
 /// ```
-/// use adapter_ui_egui::notice_text;
-/// use app::client::session::Notice;
+/// use adapter_ui_egui::emoji_suggestions;
 ///
-/// assert_eq!(notice_text(&Notice::Rejoined).as_deref(), Some("Reconnected"));
+/// let sm = emoji_suggestions(":sm");
+/// assert_eq!((sm[0].emoji, sm[0].shortcode), ("\u{1F603}", "smiley"));
+/// assert_eq!((sm[1].emoji, sm[1].shortcode), ("\u{1F604}", "smile"));
+/// assert_eq!(emoji_suggestions(":fire")[0].emoji, "\u{1F525}");
+/// assert_eq!(emoji_suggestions(":+1")[0].emoji, "\u{1F44D}");
+/// assert!(emoji_suggestions(":heart").len() <= 8);
+/// // Too short, no colon, a closing colon, or no match.
+/// assert!(emoji_suggestions(":s").is_empty());
+/// assert!(emoji_suggestions("sm").is_empty());
+/// assert!(emoji_suggestions(":smile:").is_empty());
+/// assert!(emoji_suggestions(":zzzzq").is_empty());
 /// ```
 #[must_use]
-pub fn notice_text(notice: &Notice) -> Option<String> {
-    match notice {
-        Notice::Chat(_) => None,
-        Notice::Rejected(rejection) => Some(format!("The server refused: {}", rejection.message)),
-        Notice::MediaMismatch { .. } => {
-            Some("The room switched to a different file; your player is held paused".to_owned())
-        }
-        Notice::ConnectionLost => Some("Connection lost; reconnecting\u{2026} (paused)".to_owned()),
-        Notice::Rejoined => Some("Reconnected".to_owned()),
-        Notice::NotConnected => Some("Not connected; that wasn't sent".to_owned()),
-        Notice::MemberDropped { member } => Some(format!("{} lost their connection", member.name)),
-        Notice::MemberBack { member } => Some(format!("{} is back", member.name)),
+pub fn emoji_suggestions(word: &str) -> Vec<EmojiMatch> {
+    let Some(query) = word.strip_prefix(':') else {
+        return Vec::new();
+    };
+    let query = query.to_lowercase();
+    if query.chars().count() < 2 || !query.chars().all(is_shortcode_char) {
+        return Vec::new();
     }
+    let matchers: [fn(&str, &str) -> bool; 3] = [
+        |code, q| code == q,
+        |code, q| code.starts_with(q),
+        |code, q| code.contains(q),
+    ];
+    let mut found: Vec<EmojiMatch> = Vec::new();
+    for matches in matchers {
+        for emoji in emojis::iter() {
+            if found.len() == EMOJI_SUGGESTIONS {
+                return found;
+            }
+            if found.iter().any(|m| m.emoji == emoji.as_str()) {
+                continue;
+            }
+            if let Some(shortcode) = emoji.shortcodes().find(|code| matches(code, &query)) {
+                found.push(EmojiMatch {
+                    emoji: emoji.as_str(),
+                    shortcode,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Turns a complete `:shortcode:` that ends at `cursor` (a char index) into
+/// its emoji. The opening `:` must be at the start or after whitespace, and
+/// the shortcode must exist. Returns the new text and cursor.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::complete_shortcode;
+///
+/// assert_eq!(complete_shortcode("hi :smile:", 10), Some(("hi \u{1F604}".to_owned(), 4)));
+/// assert_eq!(complete_shortcode(":fire:", 6), Some(("\u{1F525}".to_owned(), 1)));
+/// assert_eq!(complete_shortcode("x :smile: y", 9), Some(("x \u{1F604} y".to_owned(), 3)));
+/// assert_eq!(complete_shortcode("a:smile:", 8), None);
+/// assert_eq!(complete_shortcode(":nope:", 6), None);
+/// assert_eq!(complete_shortcode(":smile", 6), None);
+/// ```
+#[must_use]
+pub fn complete_shortcode(text: &str, cursor: usize) -> Option<(String, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let before = chars.get(..cursor)?;
+    let (&':', rest) = before.split_last()? else {
+        return None;
+    };
+    let open = rest.iter().rposition(|&c| c == ':')?;
+    let code: String = rest.get(open + 1..)?.iter().collect();
+    if code.is_empty() || !code.chars().all(is_shortcode_char) {
+        return None;
+    }
+    if open > 0 && !chars.get(open - 1)?.is_whitespace() {
+        return None;
+    }
+    let emoji = emojis::get_by_shortcode(&code)?.as_str();
+    let mut result: String = chars[..open].iter().collect();
+    result.push_str(emoji);
+    result.extend(chars.get(cursor..)?);
+    Some((result, open + emoji.chars().count()))
+}
+
+/// The emoji for each of [`FREQUENT_EMOJI`], in order.
+///
+/// # Examples
+///
+/// ```
+/// use adapter_ui_egui::frequent_emoji;
+///
+/// assert_eq!(frequent_emoji().len(), 24);
+/// ```
+#[must_use]
+pub fn frequent_emoji() -> Vec<&'static str> {
+    FREQUENT_EMOJI
+        .into_iter()
+        .filter_map(emojis::get_by_shortcode)
+        .map(emojis::Emoji::as_str)
+        .collect()
 }
 
 /// A position as `m:ss` (under an hour) or `h:mm:ss`; seconds are floored.
@@ -671,7 +1103,8 @@ mod tests {
 
     #[test]
     fn room_screen_flags_and_rows() {
-        let screen = RoomScreen::new(&view(false, true), true, Some(Millis(1_000)), true, None);
+        let v = view(false, true);
+        let screen = RoomScreen::new(&v, true, Some(Millis(1_000)), true, &RoomLog::new(&v));
         assert_eq!(screen.code, "K7Q2XM");
         assert_eq!(
             screen.members,
@@ -693,8 +1126,11 @@ mod tests {
         assert_eq!(
             screen.chat,
             vec![ChatLine {
+                seq: ChatSeq(1),
+                author: MemberId(1),
                 name: "Ana".into(),
-                text: "hi".into()
+                text: "hi".into(),
+                sent_at: ServerInstant(5),
             }]
         );
         assert!(screen.online);
@@ -707,61 +1143,192 @@ mod tests {
 
     #[test]
     fn room_screen_playing() {
-        assert!(RoomScreen::new(&view(true, true), true, None, true, None).playing);
+        let v = view(true, true);
+        assert!(RoomScreen::new(&v, true, None, true, &RoomLog::new(&v)).playing);
     }
 
     #[test]
     fn mismatch_needs_an_active_item() {
-        assert!(RoomScreen::new(&view(false, true), true, None, false, None).mismatch);
-        let none = RoomScreen::new(&view(false, false), true, None, false, Some("x".into()));
+        let v = view(false, true);
+        assert!(RoomScreen::new(&v, true, None, false, &RoomLog::new(&v)).mismatch);
+        let v = view(false, false);
+        let none = RoomScreen::new(&v, true, None, false, &RoomLog::new(&v));
         assert!(!none.mismatch);
         assert!(!none.playing);
         assert_eq!(none.title, None);
         assert_eq!(none.duration, None);
-        assert_eq!(none.status.as_deref(), Some("x"));
+    }
+
+    fn line(seq: u64, author: u64, at: u64) -> ChatLine {
+        ChatLine {
+            seq: ChatSeq(seq),
+            author: MemberId(author),
+            name: format!("m{author}"),
+            text: format!("t{seq}"),
+            sent_at: ServerInstant(at),
+        }
+    }
+
+    fn row(after: Option<u64>) -> SystemRow {
+        SystemRow {
+            after: after.map(ChatSeq),
+            kind: SystemKind::Rejoined,
+        }
+    }
+
+    /// A compact shape: `G(t1,t2)` for a group, `S` for a system row.
+    fn shape(entries: &[TimelineEntry<'_>]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                TimelineEntry::Group { lines, .. } => format!("G({})", lines.join(",")),
+                TimelineEntry::System(_) => "S".to_owned(),
+            })
+            .collect()
     }
 
     #[test]
-    fn notice_texts() {
-        let bo = member(2, "Bo");
-        let film = MediaFingerprint::parse("film").unwrap();
-        let chat = ChatMessage {
-            seq: ChatSeq(1),
-            author: MemberId(2),
-            author_name: bo.name.clone(),
-            text: ChatText::parse("hi").unwrap(),
-            sent_at: ServerInstant(0),
-        };
-        let rows = [
+    fn timeline_grouping_and_placement() {
+        let rows: [(Vec<ChatLine>, Vec<SystemRow>, Vec<&str>); 6] = [
             (
-                Notice::Rejected(Rejection {
-                    reason: RejectReason::Internal,
-                    message: "no".into(),
-                }),
-                Some("The server refused: no"),
+                vec![line(1, 1, 0), line(2, 1, 299_999)],
+                vec![],
+                vec!["G(t1,t2)"],
             ),
             (
-                Notice::MediaMismatch { active: film },
-                Some("The room switched to a different file; your player is held paused"),
-            ),
-            (Notice::Chat(chat), None),
-            (
-                Notice::ConnectionLost,
-                Some("Connection lost; reconnecting\u{2026} (paused)"),
-            ),
-            (Notice::Rejoined, Some("Reconnected")),
-            (
-                Notice::NotConnected,
-                Some("Not connected; that wasn't sent"),
+                vec![line(1, 1, 0), line(2, 1, 300_000)],
+                vec![],
+                vec!["G(t1,t2)"],
             ),
             (
-                Notice::MemberDropped { member: bo.clone() },
-                Some("Bo lost their connection"),
+                vec![line(1, 1, 0), line(2, 1, 300_001)],
+                vec![],
+                vec!["G(t1)", "G(t2)"],
             ),
-            (Notice::MemberBack { member: bo }, Some("Bo is back")),
+            (
+                vec![line(1, 1, 0), line(2, 2, 1)],
+                vec![],
+                vec!["G(t1)", "G(t2)"],
+            ),
+            (
+                vec![line(1, 1, 0), line(2, 1, 1)],
+                vec![row(Some(1))],
+                vec!["G(t1)", "S", "G(t2)"],
+            ),
+            (
+                vec![line(1, 1, 0), line(2, 1, 1)],
+                vec![row(None)],
+                vec!["S", "G(t1,t2)"],
+            ),
         ];
-        for (notice, want) in rows {
-            assert_eq!(notice_text(&notice).as_deref(), want, "{notice:?}");
+        for (chat, system, want) in rows {
+            assert_eq!(shape(&timeline(&chat, &system)), want);
         }
+    }
+
+    #[test]
+    fn timeline_puts_trailing_rows_last() {
+        let chat = [line(1, 1, 0)];
+        let system = [row(Some(1)), row(Some(1))];
+        assert_eq!(shape(&timeline(&chat, &system)), vec!["G(t1)", "S", "S"]);
+    }
+
+    #[test]
+    fn room_log_seeds_without_rows() {
+        let v = view(false, true);
+        let log = RoomLog::new(&v);
+        assert_eq!(log.rows().len(), 0);
+        assert_eq!(log.toasts().len(), 0);
+    }
+
+    #[test]
+    fn a_drop_is_anchored_to_the_last_message() {
+        let v = view(false, true);
+        let mut log = RoomLog::new(&v);
+        log.record(
+            Some(&Notice::MemberDropped {
+                member: member(1, "Ana"),
+            }),
+            &v,
+        );
+        assert_eq!(
+            log.rows(),
+            [SystemRow {
+                after: Some(ChatSeq(1)),
+                kind: SystemKind::Dropped("Ana".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn toasts_count_up_from_zero() {
+        let v = view(false, true);
+        let mut log = RoomLog::new(&v);
+        let rejected = Notice::Rejected(Rejection {
+            reason: RejectReason::Internal,
+            message: "no".into(),
+        });
+        log.record(Some(&rejected), &v);
+        log.record(Some(&Notice::NotConnected), &v);
+        assert_eq!(
+            log.toasts(),
+            [
+                Toast {
+                    id: 0,
+                    kind: ToastKind::Rejected("no".into())
+                },
+                Toast {
+                    id: 1,
+                    kind: ToastKind::NotConnected
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn joins_and_leaves_come_from_the_member_list() {
+        let v = view(false, true);
+        let mut log = RoomLog::new(&v);
+        let mut parts = RoomViewParts {
+            code: v.code().clone(),
+            me: MemberId(2),
+            host: MemberId(1),
+            revision: Revision(1),
+            members: vec![member(1, "Ana"), member(2, "Bo"), member(3, "Cy")],
+            disconnected: vec![],
+            media: vec![],
+            active: None,
+            chat: vec![],
+        };
+        let bigger = RoomView::new(parts.clone()).unwrap();
+        log.record(None, &bigger);
+        assert_eq!(
+            log.rows().last().map(|r| &r.kind),
+            Some(&SystemKind::Joined("Cy".into()))
+        );
+        parts.members = vec![member(1, "Ana"), member(2, "Bo")];
+        log.record(None, &RoomView::new(parts).unwrap());
+        assert_eq!(
+            log.rows().last().map(|r| &r.kind),
+            Some(&SystemKind::Left("Cy".into()))
+        );
+        assert_eq!(log.rows().len(), 2);
+    }
+
+    #[test]
+    fn the_501st_row_drops_the_first() {
+        let v = view(false, true);
+        let mut log = RoomLog::new(&v);
+        for i in 0..=MAX_ROWS {
+            let name = format!("m{i}");
+            log.record(
+                Some(&Notice::MemberBack {
+                    member: member(9, &name),
+                }),
+                &v,
+            );
+        }
+        assert_eq!(log.rows().len(), MAX_ROWS);
+        assert_eq!(log.rows()[0].kind, SystemKind::Back("m1".into()));
     }
 }

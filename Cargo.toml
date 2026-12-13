@@ -28,6 +28,8 @@ sha2 = "0.11"
 eframe = "=0.37.0"
 rfd = "=0.18.0"
 dirs = "=7.0.0"
+emojis = "=0.9.1"
+egui_kittest = { version = "=0.37.0", features = ["wgpu", "snapshot", "eframe"] }
 domain = { path = "crates/domain" }
 app = { path = "crates/app" }
 protocol = { path = "crates/protocol" }

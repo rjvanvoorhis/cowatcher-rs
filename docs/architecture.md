@@ -339,7 +339,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room`; reconnects and rejoins on transport loss (`Timing`, `connect_with`) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
-| `adapter-ui-egui` (the window: setup, room, members, chat, playback; a driving adapter; `UiHandle` + `UiAction` + `Screen`) | client | [done] first version (plan 020); theme, glyphs, and widgets per `docs/ui-styleguide.md` (plan 022); the setup screen uses them (plan 023), the room screen not yet |
+| `adapter-ui-egui` (the window: setup, room, members, chat, playback; a driving adapter; `UiHandle` + `UiAction` + `Screen`) | client | [done] first version (plan 020); theme, glyphs, and widgets per `docs/ui-styleguide.md` (plan 022); the setup screen (plan 023) and the room screen, emoji and markdown (plan 024) use them |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
 | `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, the window's settings file, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [done]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
@@ -953,6 +953,30 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   - The emoji character itself is inserted, so chat stays plain text on
     the wire and in mpv's overlay. The matching is a pure function in
     `adapter-ui-egui`'s model, not `domain`: it is a window concern.
+  - The `:` popup is egui's own `CompletionPopup`. The picker grid is
+    `FREQUENT_EMOJI` (24 shortcodes). The crate is pinned as
+    `emojis = "=0.9.1"`.
+
+- **Markdown in chat** (user decision, 2026-12-13). An inline subset:
+  bold, italic, inline code, strikethrough, and bare URLs as links.
+  - It is parsed in-house, in `domain::markup`. Both `app` (the mpv
+    overlay) and `adapter-ui-egui` (rendering) need it, adapters can't
+    share code, and `app` can't depend on an adapter, so `domain` is the
+    only shared home. It is pure text logic with no new dependency.
+  - It is rendering only: the wire carries the raw text, and `ChatText`'s
+    rules are unchanged.
+  - It is stripped to plain text in mpv's overlay.
+
+- **The window has snapshot tests.** `egui_kittest` with `wgpu`, as a
+  dev-dependency of `adapter-ui-egui`, Linux only.
+  - The references live in `crates/adapter-ui-egui/tests/snapshots/`.
+  - `UPDATE_SNAPSHOTS=1` regenerates them, and every changed PNG is
+    reviewed.
+  - Emoji aren't covered, because the harness has no system fonts.
+  - The harness is built with `build_eframe`, not `build_ui_state`: the
+    latter wraps the UI in an 8px margin the real window doesn't have.
+  - Each test holds a shared `GPU` mutex. Several live wgpu devices under
+    load crashed Mesa's lavapipe (SIGSEGV) about once per `check.sh` run.
 
 ## Open questions
 
@@ -983,10 +1007,6 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
    Windows dev machine, those tests fail instead of skipping. Plan 013 left
    this out of scope. Options: a per-platform test path helper, or skipping
    the tests on Windows.
-11. **Markdown in chat** (raised 2026-12-13; the emoji half is decided,
-   see Decisions). Chat stays plain text on the wire: markdown is
-   rendering only. Open:
-   - which subset (bold, italic, inline code, code blocks, links?);
-   - rendering with a new adapter dependency (`egui_commonmark`) or a
-     small parser into a `LayoutJob`;
-   - what mpv's `show-text` overlay shows (raw text or stripped markup).
+11. ~~Markdown in chat~~ Answered: an inline subset, parsed in
+    `domain::markup`, rendering only, and stripped in mpv's overlay (see
+    Decisions, "Markdown in chat").

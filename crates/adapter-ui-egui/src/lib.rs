@@ -12,10 +12,16 @@ mod model;
 pub mod theme;
 pub mod widgets;
 
+#[cfg(all(test, target_os = "linux"))]
+mod snapshot_tests;
+
 pub use handle::UiHandle;
 pub use model::{
-    ChatLine, MemberRow, RoomScreen, Screen, SetupField, SetupForm, SetupProblem, Start,
-    StartFailure, UiAction, avatar_slot, clock_text, notice_text, server_host,
+    ChatLine, EMOJI_SUGGESTIONS, EmojiMatch, FREQUENT_EMOJI, MemberRow, RoomLog, RoomScreen,
+    Screen, SetupField, SetupForm, SetupProblem, Start, StartFailure, SystemKind, SystemRow,
+    TimelineEntry, Toast, ToastKind, UiAction, avatar_slot, chars_left, clock_text,
+    complete_shortcode, emoji_suggestions, frequent_emoji, progress_permille, server_host,
+    timeline,
 };
 
 use app::App;
@@ -39,7 +45,8 @@ pub fn run(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cowatcher")
-            .with_inner_size([480.0, 640.0])
+            .with_inner_size(theme::WINDOW_SIZE)
+            .with_min_inner_size(theme::WINDOW_MIN_SIZE)
             .with_drag_and_drop(true),
         ..Default::default()
     };

@@ -12,6 +12,7 @@ use domain::clock::{ClockOffset, TimeSample};
 use domain::drift::{Correction, correction};
 use domain::echo::{EchoFilter, Origin, PlayerCommand, PlayerEvent};
 use domain::ids::RoomCode;
+use domain::markup;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::{DisplayName, Member};
 use domain::pending::PendingRequests;
@@ -32,10 +33,11 @@ pub const CHAT_OVERLAY: Millis = Millis(6_000);
 /// The most characters of one message drawn over the video; longer ones end with "…".
 pub const CHAT_OVERLAY_MAX_CHARS: usize = 200;
 
-/// The on-screen form of a chat message: `Name: text`, with the text cut to
-/// [`CHAT_OVERLAY_MAX_CHARS`] characters (not bytes) and `…` when it was cut.
+/// The on-screen form of a chat message: `Name: text`, with the text stripped
+/// of markup (`domain::markup::plain`) and cut to [`CHAT_OVERLAY_MAX_CHARS`]
+/// characters (not bytes), and `…` when it was cut.
 fn overlay_text(message: &ChatMessage) -> String {
-    let text = message.text.as_str();
+    let text = markup::plain(message.text.as_str());
     let mut out = format!("{}: ", message.author_name.as_str());
     out.extend(text.chars().take(CHAT_OVERLAY_MAX_CHARS));
     if text.chars().count() > CHAT_OVERLAY_MAX_CHARS {

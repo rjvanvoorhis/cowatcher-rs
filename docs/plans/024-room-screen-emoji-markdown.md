@@ -1123,3 +1123,50 @@ If it does change, stop and report. Then `scripts/check.sh` must pass.
   beyond adding `message_group`, `message_text` and `system_row`.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), one agent resumed phase by
+  phase: 4 dispatches (Phase 0; fix + A; fixes + B; fix + C). That is
+  about 650k subagent tokens in all (72k, 165k, 190k, 226k, each
+  cumulative for its leg), 123 tool uses and about 30 minutes.
+- **Verification (Opus):** after each phase, read every new or changed
+  PNG and the full diff against the plan steps. Only files in "Files to
+  touch" changed. Protected code (the setup screen, `send_draft`,
+  `protocol`, server crates, `handle.rs`) is untouched. The only new lint
+  suppression is `#[expect(clippy::struct_excessive_bools)]` on
+  `markup::Style`, whose four bools the plan fixes.
+- **Found in verification and sent back (all fixed by the implementer):**
+  - Phase 0: the snapshots had an 8px border. `build_ui_state` wraps the
+    UI in a margin. The plan's "a harness can't build an `eframe::Frame`"
+    was wrong: `build_eframe` (egui_kittest feature `eframe`) draws the
+    root `Ui`, like the real window.
+  - Phase A: `check.sh` crashed with SIGSEGV in the test binary (the
+    implementer had seen it once and called it unreproducible). Fixed
+    with a `GPU` mutex serializing the harnesses. Also `room_offline`
+    disconnected Ana instead of Bo.
+  - Phase B: the `:` popup showed 5 of 8 suggestions, because
+    `CompletionPopup` caps its height at 200px by default. Added the
+    `COMPLETION_MAX_HEIGHT` token.
+- **Deviations (accepted):** the theme goes in through
+  `with_context_setup`, and the accessibility check is off (the setup
+  inputs have no accessible names; fixing that would touch the setup
+  screen). Spinner and toast screens use `run_steps(5)`. Other changes:
+  - the header's vertical margin is `SPACE_2`, and its line is painted
+    after the central panel;
+  - `badge` wraps;
+  - the composer text is centred, and the composer is found by role;
+  - `allow_missing_glyphs()` lets emoji draw as boxes;
+  - `message_text` zeroes `interact_size.y`, and the URL trim also drops
+    `"`.
+- **Plan errors:** the `build_ui_state` claim and the popup height above.
+  Also "`Cargo.lock` adds only `emojis` and `phf*`" ignored Phase 0's
+  test crates (egui_kittest, kittest, dify, rayon, toml, …). They are
+  dev-only and expected.
+- **Checks (re-run by the verifier):** `scripts/check.sh` twice, 472
+  passed, 1 ignored. Also `cargo test -p domain markup`, the 16 PNGs with
+  no `.new`/`.diff`/`.old` files, and the `notice_text` grep. The
+  implementer reports `check-windows.sh`, the `app.rs` grep (only the
+  setup screen's `server_host`) and the `timeout` run as passing.
+- **Left for the user's manual test:** real emoji glyphs; two windows
+  against a local server (join, leave, drop and back live); pasting the
+  copied code; the mpv overlay's stripped text; links opening the browser;
+  the hover highlight on message lines (no snapshot covers a hover).

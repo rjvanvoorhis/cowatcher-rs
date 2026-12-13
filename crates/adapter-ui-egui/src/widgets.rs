@@ -4,9 +4,10 @@
 use crate::avatar_slot;
 use crate::icon::{self, Glyph, IconSize};
 use crate::theme::{self, Tone, margin};
+use domain::markup;
 use eframe::egui::{
     self, Align2, Atom, Atoms, Button, Color32, FontId, Frame, Rect, Response, RichText, Sense,
-    Stroke, TextEdit, TextStyle, Ui, Vec2, vec2,
+    Shape, Stroke, TextEdit, TextStyle, Ui, Vec2, epaint::RectShape, vec2,
 };
 
 /// The colors of a button in its three states.
@@ -400,10 +401,13 @@ pub fn badge(ui: &mut Ui, tone: Tone, glyph: Option<Glyph>, label: &str) -> Resp
                 if let Some(glyph) = glyph {
                     icon::glyph(ui, glyph, IconSize::Sm, p.tone(tone));
                 }
-                ui.label(
-                    RichText::new(label)
-                        .text_style(TextStyle::Small)
-                        .color(text_color),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .text_style(TextStyle::Small)
+                            .color(text_color),
+                    )
+                    .wrap(),
                 );
             });
         })
@@ -493,6 +497,96 @@ pub fn empty_state(
                 .color(p.text_muted),
         );
         action(ui);
+    })
+    .response
+}
+
+/// A message group: a 40-point avatar, the author's name, then each line
+/// under the name with `SPACE_1` between lines. A hovered line gets
+/// `bg_hover` (`RADIUS_SM`).
+pub fn message_group(ui: &mut Ui, name: &str, lines: &[&str]) -> Response {
+    let p = theme::palette(ui);
+    ui.horizontal_top(|ui| {
+        avatar(ui, name, theme::AVATAR_MESSAGE);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::SPACE_1;
+            ui.label(
+                RichText::new(name)
+                    .text_style(theme::author())
+                    .color(p.text_strong),
+            );
+            for line in lines {
+                let idx = ui.painter().add(Shape::Noop);
+                let r = message_text(ui, line);
+                if r.hovered() {
+                    ui.painter().set(
+                        idx,
+                        RectShape::filled(
+                            r.rect.expand(theme::SPACE_1 / 2.0),
+                            theme::RADIUS_SM,
+                            p.bg_hover,
+                        ),
+                    );
+                }
+            }
+        });
+    })
+    .response
+}
+
+/// One message line's text, with inline markup (`domain::markup`) drawn: bold,
+/// italic, strikethrough, code, and links. Wraps within the available width.
+pub fn message_text(ui: &mut Ui, text: &str) -> Response {
+    let p = theme::palette(ui);
+    // The row's height comes from the parent's `interact_size`: take the text's.
+    let row = ui
+        .scope(|ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for span in markup::parse(text) {
+                    match span {
+                        markup::Span::Text { text, style } => {
+                            let mut rich = RichText::new(text)
+                                .text_style(TextStyle::Body)
+                                .color(p.text);
+                            if style.bold {
+                                rich = rich.family(theme::strong());
+                            }
+                            if style.italic {
+                                rich = rich.italics();
+                            }
+                            if style.strike {
+                                rich = rich.strikethrough();
+                            }
+                            if style.code {
+                                rich = rich.code();
+                            }
+                            ui.add(egui::Label::new(rich).wrap());
+                        }
+                        markup::Span::Link { url } => {
+                            ui.hyperlink(url);
+                        }
+                    }
+                }
+            })
+        })
+        .inner;
+    // `horizontal_wrapped` senses nothing; hovering the line highlights it.
+    ui.interact(row.response.rect, row.response.id, Sense::hover())
+}
+
+/// A system row: a `Small` glyph and one `text_muted` line, no avatar.
+pub fn system_row(ui: &mut Ui, glyph: Glyph, text: &str) -> Response {
+    let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::SPACE_2;
+        icon::glyph(ui, glyph, IconSize::Sm, p.text_muted);
+        ui.label(
+            RichText::new(text)
+                .text_style(TextStyle::Small)
+                .color(p.text_muted),
+        );
     })
     .response
 }

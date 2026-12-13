@@ -226,6 +226,13 @@ than writing `Margin::same(16)` at call sites.
 | `HEADER_HEIGHT` | 48 | The header bar over the chat |
 | `COMPOSER_MIN_HEIGHT` | 44 | The composer |
 | `SETUP_CARD_WIDTH` | 420 | The setup card's maximum width |
+| `USER_PANEL_HEIGHT` | 52 | The user panel at the sidebar's foot |
+| `MEMBER_ROW_HEIGHT` | 44 | A member list row |
+| `PROGRESS_HEIGHT` | 4 | The now-playing progress line |
+| `MEMBERS_BREAKPOINT` | 900 | Below this window width the member list hides behind a toggle |
+| `WINDOW_SIZE` | 1000 x 640 | The window's default inner size |
+| `WINDOW_MIN_SIZE` | 720 x 480 | The window's minimum inner size |
+| `COMPLETION_MAX_HEIGHT` | 340 | The emoji popup's height cap: 8 rows, unscrolled |
 
 ### Radius, elevation, motion
 
@@ -330,17 +337,18 @@ The set the window needs, current and planned:
 | `Play`, `Pause` | Transport (solid, filled, not outlined) |
 | `Copy`, `Check` | Copy the room code (a clipboard); the 1.5 s "copied" confirmation |
 | `Send` | The composer's send button |
-| `Leave` | Leave the room (an open door with an arrow out) |
+| `Leave` | Leave the room, and the left system row (an open door with an arrow out) |
 | `File` | Choosing a file, the shared-file card |
 | `Share` | The host's "Share a file" (planned, item 8) |
 | `Stop` | The host's "Stop sharing" (planned, item 8) |
 | `Monitor` | Open the player (planned, item 8) |
-| `Users` | Toggle the member list on narrow windows |
+| `Users` | The header's member toggle, and the join system row |
 | `Crown` | The host, beside their name |
 | `Warning` | A file mismatch, a refused request |
 | `Close` | Dismiss a toast |
 | `Offline` | Reconnecting, a disconnected member |
 | `ChevronDown`, `ChevronRight` | The connection settings disclosure |
+| `Smiley` | The composer's emoji picker |
 
 ### Sizing
 
@@ -586,6 +594,13 @@ Each is one `text_muted` line with a leading `Small` glyph (`Offline`,
 belong in its history. This needs the window to keep its own
 arrival-ordered list of system rows interleaved with `RoomView::chat()`.
 That is UI state (in `adapter-ui-egui`), not domain state.
+- `RoomLog` (in `model.rs`) keeps them, each anchored to the last
+  `ChatSeq` seen when it arrived, so it stays in place when old chat drops
+  out of the history.
+- Join and leave have no `Notice`, so `RoomLog` derives them by diffing the
+  member list between updates.
+- Glyph per kind: `Joined` is `Users`, `Left` is `Leave`, `Dropped` is
+  `Offline`, `Back` and `Rejoined` are `Check`.
 
 **Empty.** Before the first message: `empty_state` with `Lg`
 `Send`, "No messages yet", and "Say hi — the room code is in the
@@ -604,6 +619,14 @@ Pinned to the bottom, with `SPACE_4` around it:
   `danger` at 0.
 - **Errors:** a send that fails parsing (too long) shows its error under the
   pill in `danger` `Small` text.
+- **Emoji:** typing `:` and two characters opens the `:` popup
+  (`egui::CompletionPopup`) with up to 8 rows of `emoji  :shortcode:`.
+  Enter and Tab accept, and Esc hides it. A typed `:shortcode:` converts to
+  its emoji. The `Smiley` button opens a picker of 24 frequent emoji.
+- **Markdown:** the inline subset (bold, italic, inline code,
+  strikethrough, and bare URLs as links; parsed by `domain::markup`) is
+  rendered by `message_text`. It is stripped to plain text in mpv's
+  overlay.
 - **While reconnecting:** the composer stays usable, because a message sent
   then gets `Notice::NotConnected`, which shows as a toast. Don't disable
   it: the outage is usually a second long, and a disabled box loses what
@@ -696,6 +719,8 @@ places.** Add a row before inventing a status.
 | Connection | `Rejoined` | — | — | system row "You're back" | Conversation |
 | Member | connected | Success | dot | — | Member list |
 | Member | disconnected, seat held | Neutral | hollow dot | name in `text_subtle` | Member list |
+| Member | joined | — | `Users` | system row "Ana joined" | Conversation |
+| Member | left | — | `Leave` | system row "Ana left" | Conversation |
 | Member | `MemberDropped` / `MemberBack` | — | `Offline` / `Check` | system row "Ana lost connection" / "Ana is back" | Conversation |
 | Member | host | — | `Crown` (`warning`) | tooltip "Host" | Member list |
 | File | matches the active item | Success | `Check` | Your copy matches | Now-playing badge |
@@ -768,20 +793,20 @@ the client is handling it.
 
 These were in plan 020's window. Plan 023 removed `ERROR_COLOR`, the
 radio buttons, the disabled code field, the problem list and the OS-theme
-row; the rest go in step 3:
+row; plan 024 (step 3) removed the rest, which are marked done:
 
 | Don't | Do |
 |---|---|
 | `const ERROR_COLOR: Color32 = Color32::from_rgb(…)` in `app.rs` | A `Palette` token |
-| `"\u{25cf} Connected"` | The user panel's presence dot + "Connected" |
-| A "Copy" text button | `icon_button(Copy)` with the `Check` confirmation |
-| `"(host)"`, `"(you)"` in parentheses | `Crown` + tooltip; a `text_subtle` "you" |
-| One status line for every notice | System rows, banners, and toasts (§5) |
-| A file mismatch in red | A Warning badge and banner |
+| `"\u{25cf} Connected"` | The user panel's presence dot + "Connected" (done, plan 024) |
+| A "Copy" text button | `icon_button(Copy)` with the `Check` confirmation (done, plan 024) |
+| `"(host)"`, `"(you)"` in parentheses | `Crown` + tooltip; a `text_subtle` "you" (done, plan 024) |
+| One status line for every notice | System rows, banners, and toasts (§5) (done, plan 024) |
+| A file mismatch in red | A Warning badge and banner (done, plan 024) |
 | Two radio buttons for Create/Join | `segmented` |
 | A disabled room code field in Create mode | Don't render it |
 | A problem list under the Start button | Each problem under its own field |
-| Everything stacked in one `CentralPanel` | The three-column layout (§5) |
+| Everything stacked in one `CentralPanel` | The three-column layout (§5) (done, plan 024) |
 | egui's default light theme on a light OS | `ctx.set_theme(ThemePreference::Dark)` |
 | `ui.add_space(12.0)`, `Margin::same(16)` | `theme::SPACE_*`, `theme::margin` |
 
@@ -826,11 +851,15 @@ status-to-tone mapping are pure functions in `model.rs`, with doctests
 like the rest of the model (see skill `testing-patterns`). Drawing is
 checked by eye in the example.
 
+Screens are pinned by snapshot tests (`src/snapshot_tests.rs`). A visual
+change regenerates them with `UPDATE_SNAPSHOTS=1`, and the changed PNGs are
+reviewed like code.
+
 ---
 
 ## 11. Migration status
 
-**Steps 1 and 2 done (plans 022, 023).** The window from plan 020 predates this guide (see §9).
+**Steps 1–3 done (plans 022, 023, 024).** The window from plan 020 predates this guide (see §9).
 The foundation goes first, so that Roadmap item 8's new screens (a room
 without media, sharing, the player opened and closed) are built on it
 rather than restyled later:
@@ -851,7 +880,7 @@ rather than restyled later:
    open and close the player, stop sharing.
 
 Each step is its own plan, verified by running the example and the window
-against a local server, with screenshots of both on Linux. Windows is
+against a local server, with snapshot tests on Linux. Windows is
 checked when the zip is built.
 
 ### Still open

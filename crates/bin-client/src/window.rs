@@ -6,7 +6,7 @@ use crate::event_loop::{self, Ending};
 use crate::settings::{self, Settings};
 use crate::start::{Connected, Mode, Running, connect, enter, title_for, wait_for_player_exit};
 use adapter_player_mpv::MpvConfig;
-use adapter_ui_egui::{RoomScreen, Screen, Start, StartFailure, UiAction, UiHandle, notice_text};
+use adapter_ui_egui::{RoomLog, RoomScreen, Screen, Start, StartFailure, UiAction, UiHandle};
 use app::client::session::{CreateRequest, JoinRequest, SessionError};
 use domain::ids::RoomCode;
 use domain::member::DisplayName;
@@ -142,7 +142,7 @@ pub async fn control(
             }
         };
         // 4. Run the session.
-        let mut status: Option<String> = None;
+        let mut log = RoomLog::new(running.session.view());
         let (inputs_tx, mut inputs_rx) = mpsc::channel(INPUT_BUFFER);
         let mut window_closed = false;
         ui.show(Screen::Room(RoomScreen::new(
@@ -150,7 +150,7 @@ pub async fn control(
             running.session.is_online(),
             running.session.room_position(),
             running.session.active_is_local(),
-            None,
+            &log,
         )));
         let outcome = event_loop::run(
             &mut running.session,
@@ -174,15 +174,13 @@ pub async fn control(
                 }
             },
             |session, notice| {
-                if let Some(text) = notice.as_ref().and_then(notice_text) {
-                    status = Some(text);
-                }
+                log.record(notice.as_ref(), session.view());
                 ui.show(Screen::Room(RoomScreen::new(
                     session.view(),
                     session.is_online(),
                     session.room_position(),
                     session.active_is_local(),
-                    status.clone(),
+                    &log,
                 )));
             },
         )
