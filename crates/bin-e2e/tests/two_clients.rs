@@ -6,7 +6,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use adapter_ws_client::{ConnectError, WsGateway};
+use adapter_ws_client::{ConnectError, Timing as ClientTiming, WsGateway};
 use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
 use app::client::ports::{MediaPlayer, ServerEvent};
 use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest, Notice};
@@ -34,9 +34,10 @@ use domain::room::{ActiveMedia, Revision};
 use domain::time::{LocalInstant, Millis, ServerInstant};
 use domain::view::RoomUpdate;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -188,7 +189,16 @@ async fn host_creates(addr: SocketAddr) -> Client {
 
 async fn guest_joins(addr: SocketAddr, ana: &mut Client) -> Client {
     let (player, clock, url) = parts(addr, LocalInstant(7_000));
-    let (gateway, events) = WsGateway::connect(&url, Some(PASSPHRASE)).await.unwrap();
+    let connected = WsGateway::connect(&url, Some(PASSPHRASE)).await.unwrap();
+    guest_joins_with(player, clock, connected, ana).await
+}
+
+async fn guest_joins_with(
+    player: Arc<FakePlayer>,
+    clock: Arc<ManualLocalClock>,
+    (gateway, events): (WsGateway, mpsc::Receiver<ServerEvent>),
+    ana: &mut Client,
+) -> Client {
     let session = ClientSession::join(
         gateway,
         player.clone(),
@@ -375,4 +385,133 @@ async fn a_wrong_passphrase_is_refused() {
         matches!(missing, Err(ConnectError::WrongPassphrase)),
         "unexpected: {missing:?}"
     );
+}
+
+/// A TCP proxy in front of the server whose connections can all be cut at
+/// once. The listener keeps accepting, so a redial goes through.
+struct Proxy {
+    addr: SocketAddr,
+    tasks: Arc<Mutex<Vec<AbortHandle>>>,
+}
+
+impl Proxy {
+    async fn start(upstream: SocketAddr) -> Proxy {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tasks: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
+        let kept = tasks.clone();
+        tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let Ok(mut up) = tokio::net::TcpStream::connect(upstream).await else {
+                    continue;
+                };
+                let task = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                });
+                kept.lock().unwrap().push(task.abort_handle());
+            }
+        });
+        Proxy { addr, tasks }
+    }
+
+    /// Drops every proxied connection (both sockets of each).
+    fn cut(&self) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_guest_rejoins() {
+    let (addr, rooms, server_clock) = start_with_clock().await;
+    let proxy = Proxy::start(addr).await;
+    let mut ana = host_creates(addr).await;
+
+    let (player, clock, url) = parts(proxy.addr, LocalInstant(7_000));
+    let timing = ClientTiming {
+        first_retry: Duration::from_millis(20),
+        max_retry: Duration::from_millis(100),
+        ..ClientTiming::default()
+    };
+    let connected = WsGateway::connect_with(&url, Some(PASSPHRASE), timing)
+        .await
+        .unwrap();
+    let mut bo = guest_joins_with(player, clock, connected, &mut ana).await;
+    ana_plays(&mut ana, &mut bo).await;
+
+    server_clock.advance(Millis(5_000));
+    proxy.cut();
+
+    // Ana sees Bo drop, and the room auto-pause.
+    let dropped = next(&mut ana).await;
+    let bo_member = Member {
+        id: MemberId(2),
+        name: name("Bo"),
+    };
+    assert_eq!(
+        dropped,
+        ServerEvent::Update(RoomUpdate::MemberDisconnected {
+            member: MemberId(2),
+            revision: Revision(4),
+        })
+    );
+    let notice = ana
+        .session
+        .handle(ClientInput::Server(dropped))
+        .await
+        .unwrap();
+    assert_eq!(
+        notice,
+        Some(Notice::MemberDropped {
+            member: bo_member.clone()
+        })
+    );
+    let paused = playback_changed(5, film_paused(5_000));
+    assert_eq!(pump(&mut ana, 1).await, vec![paused]);
+
+    // Bo notices, pauses his player, and rejoins.
+    let lost = next(&mut bo).await;
+    assert_eq!(lost, ServerEvent::ConnectionLost);
+    let notice = bo.session.handle(ClientInput::Server(lost)).await.unwrap();
+    assert_eq!(notice, Some(Notice::ConnectionLost));
+    assert!(bo.player.take_commands().contains(&PlayerCommand::Pause));
+    let rejoined = next(&mut bo).await;
+    assert!(matches!(rejoined, ServerEvent::Rejoined(_)));
+    let notice = bo
+        .session
+        .handle(ClientInput::Server(rejoined))
+        .await
+        .unwrap();
+    assert_eq!(notice, Some(Notice::Rejoined));
+    assert_eq!(bo.session.view().revision(), Revision(6));
+    assert_eq!(bo.session.view().active(), Some(&film_paused(5_000)));
+    assert!(bo.session.is_online());
+    // The pongs of the ping burst; corrections are not asserted (the offline
+    // pause's echo is still pending under a manual clock).
+    pump(&mut bo, 5).await;
+
+    // Ana sees Bo come back.
+    let back = next(&mut ana).await;
+    assert_eq!(
+        back,
+        ServerEvent::Update(RoomUpdate::MemberReconnected {
+            member: MemberId(2),
+            revision: Revision(6),
+        })
+    );
+    let notice = ana.session.handle(ClientInput::Server(back)).await.unwrap();
+    assert_eq!(notice, Some(Notice::MemberBack { member: bo_member }));
+    assert_eq!(ana.session.view().revision(), Revision(6));
+    assert_eq!(bo.session.view().revision(), Revision(6));
+
+    ana.session.leave().await;
+    bo.session.leave().await;
+    timeout(WAIT, async {
+        while !rooms.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("room was not removed");
 }

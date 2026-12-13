@@ -83,7 +83,13 @@ pub enum ServerEvent {
     },
     /// A chat message broadcast (any member's, this client's own included).
     Chat(ChatMessage),
-    /// The connection closed.
+    /// The connection dropped while in a room; the gateway is reconnecting.
+    /// Followed by exactly one `Rejoined` or `Disconnected`, with nothing in between.
+    ConnectionLost,
+    /// Back in the room after `ConnectionLost`, with a fresh snapshot.
+    Rejoined(RoomViewParts),
+    /// The connection is gone for good (outside a room, after a protocol
+    /// violation, or the gateway gave up reconnecting).
     Disconnected,
 }
 

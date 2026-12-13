@@ -7,6 +7,8 @@ its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
 its mpv player adapter on Linux and Windows (plan 008, plan 013), a command-line client (plan 009),
 and its media fingerprint adapter (plan 010) exist, the server can
 require a passphrase (plan 011), and members can chat (plan 012); the
+and reconnecting (plans 015-017: seats held through a drop, the client
+rejoins by itself); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -60,12 +62,15 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    The Windows build itself is done (plans 013, 014):
    `scripts/check-windows.sh` builds the client on Linux or Windows; the zip
    is still to do.
-7. **Reconnecting** (open question 6, answered; see Decisions). Plan 015
+7. **Reconnecting** [done] (open question 6, answered; see Decisions). Plan 015
    [done]: domain (seats with a reconnect token and connected/disconnected
    presence, auto-pause, grace expiry) and the server use cases. Plan 016
    [done]: the protocol on both sides (rejoin, leave, presence broadcasts;
    no version bump) and the server adapter's wiring (disconnect on drop,
-   the expiry timer, an idle timeout). Plan 017: the client rejoins automatically.
+   the expiry timer, an idle timeout). Plan 017
+   [done]: the client rejoins automatically (the adapter redials with
+   backoff and `rejoin_room`; the session pauses and holds while offline).
+   Item 7 is [done].
 
 ## Behaviors
 
@@ -282,8 +287,13 @@ Client (`app::client::ports`) [done], with the same async/forwarding style:
   `RoomViewParts`. `send_intent`, `select_media`, `send_chat(text)`, and
   `ping(sent)` return once queued; their replies arrive later as
   `ServerEvent`s (`Update`, `Accepted { revision }`, `Rejected(Rejection)`,
-  `Pong { sent, server }`, `Chat(ChatMessage)`, `Disconnected`), all
-  through one channel in wire order. `leave` closes
+  `Pong { sent, server }`, `Chat(ChatMessage)`, `ConnectionLost`,
+  `Rejoined(RoomViewParts)`, `Disconnected`), all
+  through one channel in wire order. `ConnectionLost` means the transport
+  dropped while in a room and the gateway is reconnecting; it is followed by
+  exactly one `Rejoined` (a fresh snapshot) or `Disconnected`, with nothing
+  in between. `Disconnected` is final: outside a room, after a protocol
+  violation, or when the gateway gave up reconnecting. `leave` closes
   the connection. `GatewayError` is `Rejected | Disconnected`, and
   `RejectReason` maps protocol codes: `room_not_found`, `room_full`,
   `not_host`, `no_active_media`, and `invalid_request` to their own
@@ -307,12 +317,12 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `DisconnectMember`, `RejoinRoom`, `ExpireMember`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection, playback intents, and chat |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback; reconnecting (`leave_room`, rejoin, presence, the expiry timer, an idle timeout) is wired, with `Timing` for tests |
-| `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room` |
+| `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room`; reconnects and rejoins on transport loss (`Timing`, `connect_with`) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows) |
+| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -643,11 +653,39 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **`leave` closes the socket quietly** (plan 007): no `Disconnected`
   event; the event channel just ends. The same happens when every
   `WsGateway` or the event receiver is dropped.
-- **No dead-link timeout in the client adapter yet** (plan 007). The
-  session's `time_ping` every 10 s keeps the Funnel connection busy;
-  detecting a silently dead link only pays off together with reconnecting
-  (open question 6). The server side has one since plan 016 (30 s idle);
-  the client's comes with plan 017.
+- **The client adapter reconnects** (plan 017).
+  - Transport loss (a close frame, a socket error, end of stream, or the
+    idle timeout) while in a room is reconnectable. A protocol violation is
+    not: it stays final, since server and client are built together. A loss
+    before create/join finished is not either: there is no seat yet.
+  - The idle timeout is 30 s without any inbound frame, three of the
+    session's 10 s pings, mirroring the server's. It applies only once a
+    seat exists.
+  - The adapter sends `ConnectionLost`, then redials at once. After a
+    failed attempt it waits 1 s, doubling up to 15 s, and gives up with
+    `Disconnected` 120 s (`RECONNECT_GRACE`) after the loss. Each attempt
+    (connect, `hello`, `rejoin_room`) is bounded by `CONNECT_TIMEOUT`.
+  - Fatal replies end it: `cannot_rejoin`, `room_not_found`,
+    `wrong_passphrase`, `unsupported_version`, and a refused `hello`.
+    Anything else is retried.
+  - The reconnect token stays in the adapter (the wire string, never
+    logged, no `Debug`); the port only gains `ConnectionLost` and
+    `Rejoined`.
+  - Requests arriving while offline are dropped with a debug log. `leave`
+    while reconnecting stops quietly.
+  - `Timing { idle_timeout, first_retry, max_retry, give_up_after }` is a
+    parameter of `WsGateway::connect_with` so tests can shrink it; `Default`
+    is production.
+- **The session pauses and holds while offline** (plan 017).
+  - `ConnectionLost` pauses the player (if it was playing) to mirror the
+    server's auto-pause, and the session goes offline.
+  - Offline, nothing is sent: `Request`, `SelectMedia`, and `Chat` give
+    `Notice::NotConnected`; ticks neither ping nor correct; user player
+    actions are classified (echoes are used up) but not forwarded.
+  - `Rejoined` rebuilds the view from the snapshot, resets the pending
+    requests (their replies died with the old connection), keeps the clock
+    samples (same server clock), sends a ping burst, and then corrects as
+    usual. Other members' drops and returns are notices.
 - **mpv exiting ends the player's event channel** (plan 008).
   `MpvPlayer::start` spawns mpv and returns `(MpvPlayer, Receiver<PlayerEvent>)`,
   like `WsGateway::connect`. When mpv exits (window closed, crash) or the

@@ -10,10 +10,10 @@ use super::ports::{
 use domain::chat::{ChatMessage, ChatText};
 use domain::clock::{ClockOffset, TimeSample};
 use domain::drift::{Correction, correction};
-use domain::echo::{EchoFilter, Origin, PlayerEvent};
+use domain::echo::{EchoFilter, Origin, PlayerCommand, PlayerEvent};
 use domain::ids::RoomCode;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
-use domain::member::DisplayName;
+use domain::member::{DisplayName, Member};
 use domain::pending::PendingRequests;
 use domain::playback::PlaybackIntent;
 use domain::room::ActiveMedia;
@@ -56,6 +56,16 @@ pub enum Notice {
     MediaMismatch { active: MediaFingerprint },
     /// A chat message arrived (this client's own come back this way too).
     Chat(ChatMessage),
+    /// The connection dropped; the player is paused and the gateway is reconnecting.
+    ConnectionLost,
+    /// The connection is back and the view was rebuilt from a fresh snapshot.
+    Rejoined,
+    /// The input needed the server but the session is offline; nothing was sent.
+    NotConnected,
+    /// Another member lost their connection (they keep their seat for a while).
+    MemberDropped { member: Member },
+    /// Another member's connection is back.
+    MemberBack { member: Member },
 }
 
 /// Why a session failed or ended.
@@ -102,6 +112,8 @@ pub struct ClientSession<G, P, C> {
     samples: Vec<TimeSample>,
     offset: Option<ClockOffset>,
     last_ping: LocalInstant,
+    /// False between `ConnectionLost` and `Rejoined`.
+    online: bool,
 }
 
 impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> ClientSession<G, P, C> {
@@ -394,6 +406,69 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///
     /// # Errors
     ///
+    /// While the gateway reconnects, the player is paused to match the
+    /// server's auto-pause, and the session sends nothing until `Rejoined`.
+    ///
+    /// ```
+    /// use app::client::ports::ServerEvent;
+    /// use app::client::session::{ClientInput, ClientSession, JoinRequest, Notice};
+    /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
+    /// use domain::drift::PlayerStatus;
+    /// use domain::echo::PlayerCommand;
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::playback::PlaybackState;
+    /// use domain::room::{ActiveMedia, Revision};
+    /// use domain::time::{LocalInstant, Millis};
+    /// use domain::view::RoomViewParts;
+    /// use std::sync::Arc;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let film = MediaFingerprint::parse("film")?;
+    /// let item = MediaItem::new(film.clone(), MediaTitle::parse("Film")?, Millis(5_400_000))?;
+    /// let bo = DisplayName::parse("Bo")?;
+    /// let parts = RoomViewParts {
+    ///     disconnected: vec![],
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(2),
+    ///     host: MemberId(1),
+    ///     revision: Revision(4),
+    ///     members: vec![
+    ///         Member { id: MemberId(1), name: DisplayName::parse("Ana")? },
+    ///         Member { id: MemberId(2), name: bo.clone() },
+    ///     ],
+    ///     media: vec![item],
+    ///     active: Some(ActiveMedia::new(film.clone(), PlaybackState::paused(Millis(0), Millis(5_400_000))?)),
+    ///     chat: vec![],
+    /// };
+    /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
+    /// let mut session = ClientSession::join(
+    ///     FakeGateway::new(Ok(parts.clone())),
+    ///     player.clone(),
+    ///     ManualLocalClock::new(LocalInstant(1_000)),
+    ///     FixedFingerprinter::new(film),
+    ///     JoinRequest { code: RoomCode::parse("K7Q2XM")?, name: bo, file: "film.mkv".into() },
+    /// )
+    /// .await?;
+    ///
+    /// // The player was playing when the connection dropped.
+    /// player.set_status(PlayerStatus { position: Millis(500), paused: false, seeking: false });
+    /// let lost = session.handle(ClientInput::Server(ServerEvent::ConnectionLost)).await?;
+    /// assert_eq!(lost, Some(Notice::ConnectionLost));
+    /// assert!(!session.is_online());
+    /// assert_eq!(player.commands(), vec![PlayerCommand::Pause]);
+    ///
+    /// let back = session.handle(ClientInput::Server(ServerEvent::Rejoined(parts))).await?;
+    /// assert_eq!(back, Some(Notice::Rejoined));
+    /// assert!(session.is_online());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
     /// Any [`SessionError`]: the connection or player is gone, or the view
     /// can't follow the server's updates (a missed revision). The session
     /// can't continue after an error.
@@ -406,6 +481,32 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
             ClientInput::PlayerExited => return Err(PlayerError::Exited.into()),
             ClientInput::Server(ServerEvent::Disconnected) => {
                 return Err(GatewayError::Disconnected.into());
+            }
+            ClientInput::Server(ServerEvent::ConnectionLost) => {
+                self.online = false;
+                let status = self.player.status().await?;
+                if !status.paused {
+                    self.echo.expect(PlayerCommand::Pause, self.clock.now());
+                    self.player.command(PlayerCommand::Pause).await?;
+                }
+                return Ok(Some(Notice::ConnectionLost));
+            }
+            ClientInput::Server(ServerEvent::Rejoined(parts)) => {
+                self.view = RoomView::new(parts)?;
+                self.pending = PendingRequests::new();
+                self.online = true;
+                self.ping_burst().await?;
+                match self.view.active().map(ActiveMedia::fingerprint) {
+                    Some(fp) if *fp != self.local => {
+                        Some(Notice::MediaMismatch { active: fp.clone() })
+                    }
+                    _ => Some(Notice::Rejoined),
+                }
+            }
+            ClientInput::Request(_) | ClientInput::SelectMedia(_) | ClientInput::Chat(_)
+                if !self.online =>
+            {
+                return Ok(Some(Notice::NotConnected));
             }
             ClientInput::Server(ServerEvent::Update(update)) => self.on_update(update)?,
             ClientInput::Server(ServerEvent::Accepted { revision }) => {
@@ -442,10 +543,15 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
                 None
             }
             ClientInput::Tick => {
-                self.maybe_ping().await?;
+                if self.online {
+                    self.maybe_ping().await?;
+                }
                 None
             }
         };
+        if !self.online {
+            return Ok(notice);
+        }
         self.correct().await?;
         Ok(notice)
     }
@@ -482,6 +588,12 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
             .is_some_and(|active| *active.fingerprint() == self.local)
     }
 
+    /// Whether the connection to the server is up (false while the gateway reconnects).
+    #[must_use]
+    pub fn is_online(&self) -> bool {
+        self.online
+    }
+
     fn build(
         gateway: G,
         player: P,
@@ -501,6 +613,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
             samples: Vec::new(),
             offset: None,
             last_ping,
+            online: true,
         }
     }
 
@@ -515,7 +628,27 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
 
     fn on_update(&mut self, update: RoomUpdate) -> Result<Option<Notice>, SessionError> {
         let before = self.view.active().map(|a| a.fingerprint().clone());
+        let presence = match &update {
+            RoomUpdate::MemberDisconnected { member, .. } => Some((*member, true)),
+            RoomUpdate::MemberReconnected { member, .. } => Some((*member, false)),
+            _ => None,
+        };
+        let who = presence.and_then(|(id, dropped)| {
+            self.view
+                .members()
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .map(|m| (m, dropped))
+        });
         self.view.apply(update)?;
+        if let Some((member, dropped)) = who {
+            return Ok(Some(if dropped {
+                Notice::MemberDropped { member }
+            } else {
+                Notice::MemberBack { member }
+            }));
+        }
         let after = self.view.active().map(ActiveMedia::fingerprint);
         Ok(match after {
             Some(fp) if before.as_ref() != Some(fp) && *fp != self.local => {
@@ -550,6 +683,9 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     async fn on_player_event(&mut self, event: PlayerEvent) -> Result<(), SessionError> {
         let now = self.clock.now();
         if self.echo.classify(event, now) == Origin::Echo {
+            return Ok(());
+        }
+        if !self.online {
             return Ok(());
         }
         if !self.active_is_local() {

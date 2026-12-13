@@ -30,6 +30,38 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 64 events behind).
 pub const EVENT_BUFFER: usize = 64;
 const COMMAND_BUFFER: usize = 32;
+/// No inbound frame for this long while in a room means the connection is
+/// lost. Mirrors the server's own idle timeout: three of the session's 10 s
+/// pings.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after noticing a loss the gateway keeps trying to rejoin. It is
+/// the server's seat hold, `domain::room::RECONNECT_GRACE`: after that the
+/// seat is gone and a rejoin cannot succeed.
+pub const GIVE_UP_AFTER: Duration = Duration::from_millis(domain::room::RECONNECT_GRACE.0);
+
+/// Reconnection timing. `Default` is production.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// No inbound frame for this long while in a room: the connection is lost.
+    pub idle_timeout: Duration,
+    /// Wait after the first failed attempt; doubles up to `max_retry`.
+    pub first_retry: Duration,
+    /// The longest wait between attempts.
+    pub max_retry: Duration,
+    /// Stop trying this long after the loss was noticed (the server's seat grace).
+    pub give_up_after: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            idle_timeout: IDLE_TIMEOUT,
+            first_retry: Duration::from_secs(1),
+            max_retry: Duration::from_secs(15),
+            give_up_after: GIVE_UP_AFTER,
+        }
+    }
+}
 
 /// Why `connect` failed.
 #[derive(Debug, thiserror::Error)]
@@ -51,7 +83,8 @@ pub enum ConnectError {
     TimedOut,
 }
 
-/// The connection to the server. Created by [`WsGateway::connect`].
+/// The connection to the server. Created by [`WsGateway::connect`]. While in
+/// a room it reconnects and rejoins by itself when the transport drops.
 pub struct WsGateway {
     commands: mpsc::Sender<Command>,
 }
@@ -59,7 +92,10 @@ pub struct WsGateway {
 type Handshaken =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn handshake(url: &str, passphrase: Option<&str>) -> Result<Handshaken, ConnectError> {
+pub(crate) async fn handshake(
+    url: &str,
+    passphrase: Option<&str>,
+) -> Result<Handshaken, ConnectError> {
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
     let hello = ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -131,6 +167,20 @@ impl WsGateway {
         url: &str,
         passphrase: Option<&str>,
     ) -> Result<(WsGateway, mpsc::Receiver<ServerEvent>), ConnectError> {
+        Self::connect_with(url, passphrase, Timing::default()).await
+    }
+
+    /// Like [`WsGateway::connect`], with explicit reconnection [`Timing`]
+    /// (tests use short ones).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`WsGateway::connect`].
+    pub async fn connect_with(
+        url: &str,
+        passphrase: Option<&str>,
+        timing: Timing,
+    ) -> Result<(WsGateway, mpsc::Receiver<ServerEvent>), ConnectError> {
         // rustls is built without a default crypto provider; without this the
         // first wss:// connect panics. `Err` only means one is already installed.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -139,7 +189,14 @@ impl WsGateway {
             .map_err(|_| ConnectError::TimedOut)??;
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_BUFFER);
         let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
-        tokio::spawn(connection::run(socket, commands_rx, events_tx));
+        tokio::spawn(connection::run(
+            socket,
+            commands_rx,
+            events_tx,
+            url.to_owned(),
+            passphrase.map(str::to_owned),
+            timing,
+        ));
         Ok((
             WsGateway {
                 commands: commands_tx,

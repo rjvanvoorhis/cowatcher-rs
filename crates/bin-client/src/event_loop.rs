@@ -83,6 +83,15 @@ fn report(notice: &Notice) {
         Notice::MediaMismatch { active } => tracing::warn!(
             "the room switched to another file ({active}); your player is held paused"
         ),
+        Notice::ConnectionLost => tracing::warn!(
+            "lost the connection to the server; reconnecting (your player is paused)"
+        ),
+        Notice::Rejoined => tracing::info!("reconnected"),
+        Notice::NotConnected => tracing::warn!("not connected; that wasn't sent"),
+        Notice::MemberDropped { member } => {
+            tracing::info!("{} lost their connection", member.name);
+        }
+        Notice::MemberBack { member } => tracing::info!("{} is back", member.name),
     }
 }
 

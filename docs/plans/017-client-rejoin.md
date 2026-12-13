@@ -464,3 +464,37 @@ events directly rather than through `pump`.
   and the session tests.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 151k
+  tokens, 54 tool uses, about 18 minutes.
+- **Verification (Opus):** read the client adapter's `run`, `reconnect`
+  and `attempt`, the `ConnectError` to `AttemptError` mapping, and
+  `ClientSession::handle`, against the plan.
+  - A `Leave` beats both the attempt and the backoff sleep (both are
+    pinned in a `select!`).
+  - The event order is `ConnectionLost`, then exactly one of `Rejoined` or
+    `Disconnected`.
+  - `wire.media` is refreshed before the new socket is served.
+  - A violation and a loss before a seat stay final.
+  - The token is never logged.
+  - The session pauses on loss, holds while offline, and rebuilds and
+    resets pending on rejoin.
+  - There is no new `#[allow]` or `#[expect]`, and `Cargo.lock` is
+    unchanged.
+- **Deviations, accepted:**
+  - `gives_up_after_the_window` waits up to 5 s. On Windows a refused
+    connect takes about 2 s, and the give-up check runs between attempts,
+    as planned.
+  - Any refused `hello` during a rejoin is fatal. `handshake` drops the
+    error code, but the server only refuses `hello` for the version or the
+    passphrase, and both are fatal anyway.
+  - `Reconnect::Rejoined` boxes its payload (clippy `large_enum_variant`).
+- **Note, not changed:** the old socket's close is awaited, for up to
+  `CLOSE_TIMEOUT` (2 s), before `ConnectionLost` is sent. That is a small
+  delay to the user's notice.
+- **Checks (re-run here):**
+  - `scripts/check.sh` passes 4/4, with 396 tests.
+  - `adapter-ws-client --test gateway` passed 3 times in a row (21/21
+    each).
+  - `bin-e2e --test two_clients` passed 3 times in a row (3/3 each,
+    including `a_dropped_guest_rejoins`).

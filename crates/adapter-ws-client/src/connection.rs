@@ -2,6 +2,7 @@
 //! Ping frames while the task reads.
 
 use crate::mapping::{self, MappingError, Outgoing};
+use crate::{CONNECT_TIMEOUT, ConnectError, Timing, handshake};
 use app::client::ports::{GatewayError, Rejection, ServerEvent};
 use domain::ids::MemberId;
 use domain::media::MediaItem;
@@ -9,12 +10,12 @@ use domain::room::Revision;
 use domain::time::{LocalInstant, ServerInstant};
 use domain::view::{RoomUpdate, RoomViewParts};
 use futures_util::{SinkExt, StreamExt};
-use protocol::{ClientMessage, ServerMessage};
+use protocol::{ClientMessage, ErrorCode, ServerMessage};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -34,13 +35,25 @@ pub(crate) enum Command {
     Leave(oneshot::Sender<()>),
 }
 
+/// The request id of the `rejoin_room` sent on a fresh connection.
+const REJOIN_REQUEST_ID: u64 = 1;
+
+/// What a rejoin needs. The token is a secret: no `Debug`, never logged.
+struct Seat {
+    code: String,
+    member_id: u64,
+    token: String,
+}
+
 /// Per-connection state: request ids, callers awaiting a snapshot, and the
-/// room's media list (for the active item's duration).
+/// room's media list (for the active item's duration), plus the seat once a
+/// room is created or joined.
 #[derive(Default)]
 struct Wire {
     last_id: u64,
     waiters: HashMap<u64, Waiter>,
     media: Vec<MediaItem>,
+    seat: Option<Seat>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,13 +88,13 @@ impl Wire {
                 request_id,
                 member_id,
                 room,
-                reconnect_token: _, // stored by plan 017
+                reconnect_token,
             }
             | ServerMessage::RoomJoined {
                 request_id,
                 member_id,
                 room,
-                reconnect_token: _, // stored by plan 017
+                reconnect_token,
             } => {
                 let waiter = self
                     .waiters
@@ -89,6 +102,11 @@ impl Wire {
                     .ok_or(Violation::UnknownRequest(request_id))?;
                 let parts = mapping::view_parts(member_id, &room)?;
                 self.media.clone_from(&parts.media);
+                self.seat = Some(Seat {
+                    code: room.code.clone(),
+                    member_id,
+                    token: reconnect_token,
+                });
                 let _ = waiter.send(Ok(parts));
                 return Ok(None);
             }
@@ -169,11 +187,15 @@ impl Wire {
 enum Input {
     Command(Option<Command>),
     Frame(Option<Result<Message, WsError>>),
+    Idle,
 }
 
 enum End {
     Quiet(Option<oneshot::Sender<()>>),
+    /// The transport failed: close, error, end of stream, a failed send, or idle.
     Lost,
+    /// The server broke the protocol (a bug; never retried).
+    Violation,
 }
 
 async fn send(socket: &mut Socket, message: &ClientMessage) -> bool {
@@ -191,65 +213,283 @@ async fn close(socket: &mut Socket) {
     .await;
 }
 
+/// Serves one connection until it ends.
+async fn serve(
+    socket: &mut Socket,
+    wire: &mut Wire,
+    commands: &mut mpsc::Receiver<Command>,
+    events: &mpsc::Sender<ServerEvent>,
+    timing: &Timing,
+) -> End {
+    let mut last_inbound = Instant::now();
+    loop {
+        let input = tokio::select! {
+            command = commands.recv() => Input::Command(command),
+            frame = socket.next() => Input::Frame(frame),
+            () = sleep_until(last_inbound + timing.idle_timeout), if wire.seat.is_some() => Input::Idle,
+        };
+        match input {
+            Input::Command(None) => return End::Quiet(None),
+            Input::Command(Some(Command::Leave(done))) => {
+                // Free the seat at once; a failed send just means it is already gone.
+                let _ = send(socket, &wire.outbound(Outgoing::Leave, None)).await;
+                return End::Quiet(Some(done));
+            }
+            Input::Command(Some(Command::Request { outgoing, waiter })) => {
+                let message = wire.outbound(outgoing, waiter);
+                if !send(socket, &message).await {
+                    return End::Lost;
+                }
+            }
+            Input::Idle => {
+                tracing::warn!("no frame from the server for {:?}", timing.idle_timeout);
+                return End::Lost;
+            }
+            Input::Frame(Some(Ok(frame))) => {
+                last_inbound = Instant::now();
+                match frame {
+                    Message::Text(text) => match wire.inbound(text.as_str()) {
+                        Ok(Some(event)) => {
+                            if events.send(event).await.is_err() {
+                                return End::Quiet(None);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(violation) => {
+                            tracing::warn!("protocol violation: {violation}");
+                            return End::Violation;
+                        }
+                    },
+                    // tungstenite answers pings itself.
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    Message::Binary(_) | Message::Frame(_) => {
+                        tracing::warn!("protocol violation: {}", Violation::Frame);
+                        return End::Violation;
+                    }
+                    Message::Close(_) => return End::Lost,
+                }
+            }
+            Input::Frame(Some(Err(_)) | None) => return End::Lost,
+        }
+    }
+}
+
+/// Why one rejoin attempt failed.
+enum AttemptError {
+    /// Redialing cannot help (the seat is gone, or the server refuses us).
+    Fatal(String),
+    Retry(String),
+}
+
+impl From<ConnectError> for AttemptError {
+    fn from(error: ConnectError) -> Self {
+        match error {
+            // A refusal of `hello` is deterministic: wrong passphrase, unsupported version.
+            ConnectError::WrongPassphrase | ConnectError::Refused(_) => {
+                AttemptError::Fatal(error.to_string())
+            }
+            other => AttemptError::Retry(other.to_string()),
+        }
+    }
+}
+
+/// One redial: connect, hello, `rejoin_room`, and wait for the snapshot.
+async fn attempt(
+    url: &str,
+    passphrase: Option<&str>,
+    seat: &Seat,
+) -> Result<(Socket, RoomViewParts, String), AttemptError> {
+    let mut socket = handshake(url, passphrase).await?;
+    let rejoin = ClientMessage::RejoinRoom {
+        request_id: REJOIN_REQUEST_ID,
+        code: seat.code.clone(),
+        member_id: seat.member_id,
+        token: seat.token.clone(),
+    };
+    if !send(&mut socket, &rejoin).await {
+        return Err(AttemptError::Retry("cannot send rejoin_room".to_owned()));
+    }
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Text(text))) => {
+                return match serde_json::from_str::<ServerMessage>(text.as_str()) {
+                    Ok(ServerMessage::RoomJoined {
+                        request_id: REJOIN_REQUEST_ID,
+                        member_id,
+                        room,
+                        reconnect_token,
+                    }) => match mapping::view_parts(member_id, &room) {
+                        Ok(parts) => Ok((socket, parts, reconnect_token)),
+                        Err(e) => Err(AttemptError::Retry(format!("bad snapshot: {e}"))),
+                    },
+                    Ok(ServerMessage::Error {
+                        request_id: Some(REJOIN_REQUEST_ID),
+                        code:
+                            code @ (ErrorCode::CannotRejoin
+                            | ErrorCode::RoomNotFound
+                            | ErrorCode::WrongPassphrase
+                            | ErrorCode::UnsupportedVersion),
+                        ..
+                    }) => Err(AttemptError::Fatal(format!("the server answered {code:?}"))),
+                    Ok(ServerMessage::Error { code, .. }) => {
+                        Err(AttemptError::Retry(format!("the server answered {code:?}")))
+                    }
+                    Ok(_) => Err(AttemptError::Retry(
+                        "unexpected reply to rejoin_room".to_owned(),
+                    )),
+                    Err(e) => Err(AttemptError::Retry(format!("unparseable reply: {e}"))),
+                };
+            }
+            Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
+                return Err(AttemptError::Retry("unexpected frame".to_owned()));
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(AttemptError::Retry("closed during rejoin".to_owned()));
+            }
+            Some(Err(e)) => return Err(AttemptError::Retry(e.to_string())),
+        }
+    }
+}
+
+enum Reconnect {
+    Rejoined(Box<Socket>, Box<RoomViewParts>, String),
+    /// Out of time, or a fatal reply.
+    GaveUp,
+    /// The user left while reconnecting.
+    Left(oneshot::Sender<()>),
+    /// The command channel closed.
+    Dropped,
+}
+
+/// Redials with backoff until it rejoins, gives up, or the user leaves.
+async fn reconnect(
+    url: &str,
+    passphrase: Option<&str>,
+    seat: &Seat,
+    timing: &Timing,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Reconnect {
+    let lost_at = Instant::now();
+    let mut delay = timing.first_retry;
+    loop {
+        if lost_at.elapsed() >= timing.give_up_after {
+            tracing::warn!("gave up reconnecting: out of time");
+            return Reconnect::GaveUp;
+        }
+        let attempting = timeout(CONNECT_TIMEOUT, attempt(url, passphrase, seat));
+        tokio::pin!(attempting);
+        let result = loop {
+            tokio::select! {
+                result = &mut attempting => break result,
+                command = commands.recv() => match command {
+                    None => return Reconnect::Dropped,
+                    Some(Command::Leave(done)) => return Reconnect::Left(done),
+                    Some(Command::Request { .. }) => {
+                        tracing::debug!("dropped a request while reconnecting");
+                    }
+                },
+            }
+        };
+        match result {
+            Ok(Ok((socket, parts, token))) => {
+                return Reconnect::Rejoined(Box::new(socket), Box::new(parts), token);
+            }
+            Ok(Err(AttemptError::Fatal(reason))) => {
+                tracing::warn!("gave up reconnecting: {reason}");
+                return Reconnect::GaveUp;
+            }
+            Ok(Err(AttemptError::Retry(reason))) => {
+                tracing::debug!("reconnect attempt failed: {reason}");
+            }
+            Err(_) => tracing::debug!("reconnect attempt failed: timed out"),
+        }
+        let backoff = sleep(delay);
+        tokio::pin!(backoff);
+        loop {
+            tokio::select! {
+                () = &mut backoff => break,
+                command = commands.recv() => match command {
+                    None => return Reconnect::Dropped,
+                    Some(Command::Leave(done)) => return Reconnect::Left(done),
+                    Some(Command::Request { .. }) => {
+                        tracing::debug!("dropped a request while reconnecting");
+                    }
+                },
+            }
+        }
+        delay = (delay * 2).min(timing.max_retry);
+    }
+}
+
 pub(crate) async fn run(
     mut socket: Socket,
     mut commands: mpsc::Receiver<Command>,
     events: mpsc::Sender<ServerEvent>,
+    url: String,
+    passphrase: Option<String>,
+    timing: Timing,
 ) {
     let mut wire = Wire::default();
-    let end = loop {
-        let input = tokio::select! {
-            command = commands.recv() => Input::Command(command),
-            frame = socket.next() => Input::Frame(frame),
+    loop {
+        let end = serve(&mut socket, &mut wire, &mut commands, &events, &timing).await;
+        match end {
+            End::Quiet(done) => {
+                // Waiting create/join callers get Disconnected now.
+                drop(wire);
+                drop(commands);
+                close(&mut socket).await;
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                return;
+            }
+            End::Lost if wire.seat.is_some() => {}
+            End::Lost | End::Violation => {
+                // Waiting create/join callers get Disconnected now, not after the event send below.
+                drop(wire);
+                // Later gateway calls fail with Disconnected before the event is seen.
+                drop(commands);
+                let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+                let _ = events.send(ServerEvent::Disconnected).await;
+                return;
+            }
+        }
+        // Lost while in a room: redial and rejoin.
+        tracing::warn!("connection lost; reconnecting");
+        wire.waiters.clear();
+        let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+        if events.send(ServerEvent::ConnectionLost).await.is_err() {
+            return;
+        }
+        let Some(seat) = wire.seat.as_ref() else {
+            return; // unreachable: checked above
         };
-        match input {
-            Input::Command(None) => break End::Quiet(None),
-            Input::Command(Some(Command::Leave(done))) => {
-                // Free the seat at once; a failed send just means it is already gone.
-                let _ = send(&mut socket, &wire.outbound(Outgoing::Leave, None)).await;
-                break End::Quiet(Some(done));
-            }
-            Input::Command(Some(Command::Request { outgoing, waiter })) => {
-                let message = wire.outbound(outgoing, waiter);
-                if !send(&mut socket, &message).await {
-                    break End::Lost;
+        match reconnect(&url, passphrase.as_deref(), seat, &timing, &mut commands).await {
+            Reconnect::Rejoined(new_socket, parts, token) => {
+                tracing::info!("rejoined room {}", parts.code);
+                wire.media.clone_from(&parts.media);
+                wire.last_id = REJOIN_REQUEST_ID;
+                if let Some(seat) = wire.seat.as_mut() {
+                    seat.token = token;
+                }
+                socket = *new_socket;
+                if events.send(ServerEvent::Rejoined(*parts)).await.is_err() {
+                    close(&mut socket).await;
+                    return;
                 }
             }
-            Input::Frame(Some(Ok(Message::Text(text)))) => match wire.inbound(text.as_str()) {
-                Ok(Some(event)) => {
-                    if events.send(event).await.is_err() {
-                        break End::Quiet(None);
-                    }
-                }
-                Ok(None) => {}
-                Err(violation) => {
-                    tracing::warn!("protocol violation: {violation}");
-                    break End::Lost;
-                }
-            },
-            // tungstenite answers pings itself.
-            Input::Frame(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
-            Input::Frame(Some(Ok(Message::Binary(_) | Message::Frame(_)))) => {
-                tracing::warn!("protocol violation: {}", Violation::Frame);
-                break End::Lost;
+            Reconnect::GaveUp => {
+                drop(wire);
+                drop(commands);
+                let _ = events.send(ServerEvent::Disconnected).await;
+                return;
             }
-            Input::Frame(Some(Ok(Message::Close(_)) | Err(_)) | None) => break End::Lost,
-        }
-    };
-    // Waiting create/join callers get Disconnected now, not after the event send below.
-    drop(wire);
-    // Later gateway calls fail with Disconnected before the event is seen.
-    drop(commands);
-    match end {
-        End::Quiet(done) => {
-            close(&mut socket).await;
-            if let Some(done) = done {
+            Reconnect::Left(done) => {
                 let _ = done.send(());
+                return;
             }
-        }
-        End::Lost => {
-            let _ = socket.close(None).await;
-            let _ = events.send(ServerEvent::Disconnected).await;
+            Reconnect::Dropped => return,
         }
     }
 }

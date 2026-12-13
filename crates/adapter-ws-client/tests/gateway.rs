@@ -6,7 +6,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use adapter_ws_client::{ConnectError, WsGateway};
+use adapter_ws_client::{ConnectError, Timing, WsGateway};
 use app::client::ports::{GatewayError, RejectReason, Rejection, ServerEvent, SessionGateway};
 use domain::chat::{ChatMessage, ChatSeq, ChatText};
 use domain::ids::{MemberId, RoomCode};
@@ -650,4 +650,229 @@ async fn presence_broadcasts_become_updates() {
             revision: Revision(4),
         }))
     );
+}
+
+// ---- reconnecting ----
+
+fn fast(give_up_after: Duration) -> Timing {
+    Timing {
+        idle_timeout: Duration::from_millis(300),
+        first_retry: Duration::from_millis(20),
+        max_retry: Duration::from_millis(100),
+        give_up_after,
+    }
+}
+
+async fn accept_on(listener: &TcpListener) -> Server {
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    tokio_tungstenite::accept_async(stream).await.unwrap()
+}
+
+/// Accepts a redial on `listener`: hello, welcome, then returns the socket.
+async fn redial(listener: &TcpListener) -> Server {
+    let mut server = accept_on(listener).await;
+    assert!(matches!(
+        recv(&mut server).await,
+        ClientMessage::Hello { .. }
+    ));
+    send(
+        &mut server,
+        &ServerMessage::Welcome {
+            protocol_version: 1,
+        },
+    )
+    .await;
+    server
+}
+
+/// Like `joined`, but with explicit timing and the listener kept alive.
+async fn joined_with(
+    timing: Timing,
+) -> (WsGateway, mpsc::Receiver<ServerEvent>, Server, TcpListener) {
+    let (listener, url) = bind().await;
+    let (client, server) = tokio::join!(
+        WsGateway::connect_with(&url, None, timing),
+        redial(&listener)
+    );
+    let (gateway, events) = client.unwrap();
+    let mut server = server;
+    let join = gateway.join_room(code(), name("Bo"));
+    let script = async {
+        assert!(matches!(
+            recv(&mut server).await,
+            ClientMessage::JoinRoom { request_id: 1, .. }
+        ));
+        send(
+            &mut server,
+            &ServerMessage::RoomJoined {
+                request_id: 1,
+                member_id: 2,
+                reconnect_token: "token-2".into(),
+                room: snapshot(
+                    2,
+                    vec![member_dto(1, "Ana"), member_dto(2, "Bo")],
+                    Some(film_paused_at_0()),
+                ),
+            },
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(join, script);
+    result.unwrap();
+    (gateway, events, server, listener)
+}
+
+fn rejoin_reply(revision: u64) -> ServerMessage {
+    ServerMessage::RoomJoined {
+        request_id: 1,
+        member_id: 2,
+        reconnect_token: "token-2".into(),
+        room: snapshot(
+            revision,
+            vec![member_dto(1, "Ana"), member_dto(2, "Bo")],
+            Some(film_paused_at_0()),
+        ),
+    }
+}
+
+async fn expect_rejoin_request(server: &mut Server) {
+    assert_eq!(
+        recv(server).await,
+        ClientMessage::RejoinRoom {
+            request_id: 1,
+            code: "K7Q2XM".into(),
+            member_id: 2,
+            token: "token-2".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_connection_rejoins() {
+    let (_gateway, mut events, server, listener) = joined_with(fast(Duration::from_secs(2))).await;
+    drop(server);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::ConnectionLost)
+    );
+    let mut server = redial(&listener).await;
+    expect_rejoin_request(&mut server).await;
+    send(&mut server, &rejoin_reply(5)).await;
+    match next_event(&mut events).await {
+        Some(ServerEvent::Rejoined(parts)) => {
+            assert_eq!(parts.revision, Revision(5));
+            assert_eq!(parts.me, MemberId(2));
+        }
+        other => panic!("expected Rejoined, got {other:?}"),
+    }
+    // The new socket is live.
+    send(
+        &mut server,
+        &ServerMessage::MemberLeft {
+            revision: 6,
+            member_id: 1,
+            host: 2,
+        },
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Update(RoomUpdate::MemberLeft {
+            member: MemberId(1),
+            host: MemberId(2),
+            revision: Revision(6),
+        }))
+    );
+}
+
+#[tokio::test]
+async fn a_refused_rejoin_is_final() {
+    let (_gateway, mut events, server, listener) = joined_with(fast(Duration::from_secs(2))).await;
+    drop(server);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::ConnectionLost)
+    );
+    let mut server = redial(&listener).await;
+    expect_rejoin_request(&mut server).await;
+    send(
+        &mut server,
+        &ServerMessage::Error {
+            request_id: Some(1),
+            code: ErrorCode::CannotRejoin,
+            message: "seat gone".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Disconnected)
+    );
+    assert_eq!(next_event(&mut events).await, None);
+}
+
+#[tokio::test]
+async fn gives_up_after_the_window() {
+    let (_gateway, mut events, server, listener) =
+        joined_with(fast(Duration::from_millis(300))).await;
+    drop(server);
+    drop(listener);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::ConnectionLost)
+    );
+    let next = timeout(WAIT, events.recv())
+        .await
+        .expect("did not give up in time");
+    assert_eq!(next, Some(ServerEvent::Disconnected));
+    assert_eq!(next_event(&mut events).await, None);
+}
+
+#[tokio::test]
+async fn leave_while_reconnecting_is_quiet() {
+    let (gateway, mut events, server, listener) = joined_with(fast(Duration::from_secs(30))).await;
+    drop(server);
+    drop(listener);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::ConnectionLost)
+    );
+    timeout(WAIT, gateway.leave()).await.expect("leave hung");
+    assert_eq!(next_event(&mut events).await, None);
+}
+
+#[tokio::test]
+async fn a_silent_server_is_lost() {
+    let (_gateway, mut events, _server, _listener) =
+        joined_with(fast(Duration::from_secs(2))).await;
+    let next = timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("no idle timeout");
+    assert_eq!(next, Some(ServerEvent::ConnectionLost));
+}
+
+#[tokio::test]
+async fn requests_while_reconnecting_are_dropped() {
+    let (gateway, mut events, server, listener) = joined_with(fast(Duration::from_secs(2))).await;
+    drop(server);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::ConnectionLost)
+    );
+    assert_eq!(gateway.send_intent(PlaybackIntent::Play).await, Ok(()));
+    let mut server = redial(&listener).await;
+    expect_rejoin_request(&mut server).await;
+    send(&mut server, &rejoin_reply(5)).await;
+    assert!(matches!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Rejoined(_))
+    ));
+    gateway.ping(LocalInstant(7)).await.unwrap();
+    assert!(matches!(
+        recv(&mut server).await,
+        ClientMessage::TimePing {
+            client_sent_ms: 7,
+            ..
+        }
+    ));
 }

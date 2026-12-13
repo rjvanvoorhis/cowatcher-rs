@@ -12,7 +12,7 @@ adapter-ws-client.workspace = true
 app.workspace = true
 domain.workspace = true
 axum.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time", "io-util"] }
 
 [lints]
 workspace = true

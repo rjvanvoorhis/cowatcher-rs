@@ -5,6 +5,7 @@ use crate::client::ports::{RejectReason, ServerEvent};
 use crate::testing::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
 use domain::chat::{ChatMessage, ChatSeq, ChatText};
 use domain::drift::PlayerStatus;
+use domain::echo::ECHO_WINDOW;
 use domain::echo::PlayerCommand;
 use domain::ids::MemberId;
 use domain::member::Member;
@@ -506,5 +507,184 @@ async fn u_incoming_chat_is_a_notice_once() -> TestResult {
     assert_eq!(fx.session.view().revision(), Revision(4));
     assert_eq!(fx.session.handle(input).await?, None);
     assert_eq!(fx.session.view().chat().len(), 1);
+    Ok(())
+}
+
+async fn lost(fx: &mut Fx) -> TestResult {
+    let notice = fx
+        .session
+        .handle(ClientInput::Server(ServerEvent::ConnectionLost))
+        .await?;
+    assert_eq!(notice, Some(Notice::ConnectionLost));
+    assert!(!fx.session.is_online());
+    Ok(())
+}
+
+fn rejoined(parts: RoomViewParts) -> ClientInput {
+    ClientInput::Server(ServerEvent::Rejoined(parts))
+}
+
+#[tokio::test]
+async fn v_offline_requests_are_not_sent() -> TestResult {
+    let mut fx = synced().await?;
+    lost(&mut fx).await?;
+    let notice = fx
+        .session
+        .handle(ClientInput::Request(PlaybackIntent::Play))
+        .await?;
+    assert_eq!(notice, Some(Notice::NotConnected));
+    let notice = fx
+        .session
+        .handle(ClientInput::Chat(ChatText::parse("hi")?))
+        .await?;
+    assert_eq!(notice, Some(Notice::NotConnected));
+    let notice = fx.session.handle(ClientInput::SelectMedia(None)).await?;
+    assert_eq!(notice, Some(Notice::NotConnected));
+    assert_eq!(fx.gateway.calls(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn w_offline_tick_neither_pings_nor_corrects() -> TestResult {
+    let mut fx = synced().await?;
+    lost(&mut fx).await?;
+    fx.player.set_status(status(0, false));
+    fx.clock.set(LocalInstant(1_200 + PING_INTERVAL.0 + 1));
+    fx.session.handle(ClientInput::Tick).await?;
+    assert_eq!(fx.gateway.calls(), vec![]);
+    assert_eq!(fx.player.commands(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn x_offline_user_action_sends_nothing() -> TestResult {
+    let mut fx = synced().await?;
+    lost(&mut fx).await?;
+    fx.session
+        .handle(ClientInput::Player(PlayerEvent::Paused))
+        .await?;
+    assert_eq!(fx.gateway.calls(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn y_losing_while_paused_sends_no_player_command() -> TestResult {
+    let mut fx = synced().await?;
+    lost(&mut fx).await?;
+    assert_eq!(fx.player.commands(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn z_losing_while_playing_pauses_the_player_once() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.set_status(status(500, false));
+    lost(&mut fx).await?;
+    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    // The pause's echo is used up, not sent as an intent.
+    fx.session
+        .handle(ClientInput::Player(PlayerEvent::Paused))
+        .await?;
+    assert_eq!(fx.gateway.calls(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn za_rejoined_snapshot_is_followed_after_the_echo_window() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.set_status(status(500, false));
+    lost(&mut fx).await?;
+    let _ = fx.player.take_commands();
+    let mut new = parts()?;
+    new.revision = Revision(8);
+    new.active = Some(ActiveMedia::new(
+        fp("film")?,
+        PlaybackState::paused(Millis(7_000), Millis(FILM_MS))?,
+    ));
+    assert_eq!(
+        fx.session.handle(rejoined(new)).await?,
+        Some(Notice::Rejoined)
+    );
+    assert!(fx.session.is_online());
+    assert_eq!(fx.session.view().revision(), Revision(8));
+    fx.player.set_status(status(500, true));
+    fx.clock.set(LocalInstant(1_200 + ECHO_WINDOW.0 + 1));
+    fx.session.handle(ClientInput::Tick).await?;
+    assert_eq!(
+        fx.player.commands(),
+        vec![PlayerCommand::Seek(Millis(7_000))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zb_rejoined_with_another_item_is_a_mismatch() -> TestResult {
+    let mut fx = synced().await?;
+    lost(&mut fx).await?;
+    let mut new = parts()?;
+    new.active = Some(ActiveMedia::new(
+        fp("other")?,
+        PlaybackState::paused(Millis(0), Millis(3_000_000))?,
+    ));
+    assert_eq!(
+        fx.session.handle(rejoined(new)).await?,
+        Some(Notice::MediaMismatch {
+            active: fp("other")?
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zc_presence_updates_are_notices() -> TestResult {
+    let mut fx = synced().await?;
+    let ana = member(1, "Ana")?;
+    let drop = update(RoomUpdate::MemberDisconnected {
+        member: MemberId(1),
+        revision: Revision(5),
+    });
+    assert_eq!(
+        fx.session.handle(drop).await?,
+        Some(Notice::MemberDropped {
+            member: ana.clone()
+        })
+    );
+    assert!(!fx.session.view().is_connected(MemberId(1)));
+    let back = update(RoomUpdate::MemberReconnected {
+        member: MemberId(1),
+        revision: Revision(6),
+    });
+    assert_eq!(
+        fx.session.handle(back).await?,
+        Some(Notice::MemberBack { member: ana })
+    );
+    assert!(fx.session.view().is_connected(MemberId(1)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn zd_rejoined_resets_pending_requests() -> TestResult {
+    let mut fx = synced().await?;
+    fx.session
+        .handle(ClientInput::Request(PlaybackIntent::Play))
+        .await?;
+    lost(&mut fx).await?;
+    fx.player.set_status(status(0, false));
+    let _ = fx.player.take_commands();
+    fx.session.handle(rejoined(parts()?)).await?;
+    // The lost request no longer blocks correction: the paused room pauses the player.
+    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ze_rejoined_sends_a_ping_burst() -> TestResult {
+    let mut fx = synced().await?;
+    lost(&mut fx).await?;
+    fx.session.handle(rejoined(parts()?)).await?;
+    assert_eq!(
+        fx.gateway.calls(),
+        vec![GatewayCall::Ping(LocalInstant(1_200)); INITIAL_PINGS]
+    );
     Ok(())
 }
