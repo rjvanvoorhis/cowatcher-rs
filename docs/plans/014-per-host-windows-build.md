@@ -278,3 +278,21 @@ release build takes about 1.5 minutes).
   way. Git Bash runs either.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 61k
+  tokens, 12 tool uses, about 7 minutes. Deviations: none.
+- **Planning (Opus):** every tool fact was checked live on the Windows host
+  before writing the plan: the static vs dynamic CRT imports, `check.sh`
+  passing with `crt-static`, the `llvm-tools` path and output format, and
+  that `RUSTFLAGS` overrides the config (an empty override does not). That
+  is why the implementer had nothing to re-derive.
+- **Verification (Opus):** the diff matches the plan line for line, and
+  nothing outside "Files to touch" changed. Re-run here:
+  - `scripts/check.sh`: 4/4 pass (323 tests).
+  - `scripts/check-windows.sh`: clippy, build and dlls all pass, exit 0.
+  - With `RUSTFLAGS="-C target-feature=-crt-static"`: `FAIL  dlls`
+    listing `VCRUNTIME140.dll` and the `api-ms-win-crt-*` DLLs, exit 1.
+    After that, a plain run passes again.
+  - The script is mode 100755 with LF endings.
+- **Deferred to the Linux machine:** `scripts/check-windows.sh` there
+  (the MinGW path, and `llvm-objdump` on Linux reading a PE file).

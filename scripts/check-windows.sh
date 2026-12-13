@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# The Windows client cross-check: clippy and a release build of the client for
-# x86_64-pc-windows-gnu, then a check that the .exe imports no MinGW runtime
-# DLLs (they would have to ship in the zip). Needs `mingw-w64`
-# (`sudo apt install mingw-w64`); no nasm or cmake. Not part of check.sh,
-# because not every machine has mingw.
+# The Windows client check, building for the host it runs on: clippy and a
+# release build of the client, then a check that the .exe imports no C or C++
+# runtime DLLs (they would have to ship in the zip).
+#   - On Linux it cross-compiles x86_64-pc-windows-gnu and needs `mingw-w64`
+#     (`sudo apt install mingw-w64`).
+#   - On Windows it builds x86_64-pc-windows-msvc natively with a static C
+#     runtime (.cargo/config.toml) and needs the Visual Studio Build Tools.
+# The two hosts make different .exes; either one can ship. Not part of
+# check.sh, because the release build is slow and needs per-host tooling.
 #
 #   scripts/check-windows.sh            # all steps
 #   scripts/check-windows.sh -v         # also print output of passing steps
@@ -11,15 +15,33 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 2
 
-if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-    echo 'missing x86_64-w64-mingw32-gcc: sudo apt install mingw-w64'
+host=$(rustc -vV | sed -n 's/^host: //p')
+case $host in
+    *-linux-*)
+        target=x86_64-pc-windows-gnu
+        if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            echo 'missing x86_64-w64-mingw32-gcc: sudo apt install mingw-w64'
+            exit 2
+        fi
+        ;;
+    *-windows-msvc)
+        target=x86_64-pc-windows-msvc
+        ;;
+    *)
+        echo "unsupported host $host: build the Windows client on Linux (MinGW) or Windows (MSVC)"
+        exit 2
+        ;;
+esac
+
+objdump="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objdump"
+if [[ ! -x $objdump && ! -x $objdump.exe ]]; then
+    echo 'missing llvm-objdump: rustup component add llvm-tools'
     exit 2
 fi
 
 verbose=0
 [[ "${1:-}" == "-v" ]] && verbose=1
 
-target=x86_64-pc-windows-gnu
 failed=0
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
@@ -37,12 +59,13 @@ step() {
     fi
 }
 
-# Fails, printing the names, if the .exe imports a MinGW runtime DLL.
-no_mingw_dlls() {
+# Fails, printing the names, if the .exe imports a C or C++ runtime DLL
+# (MinGW's or MSVC's) that would have to ship in the zip.
+no_runtime_dlls() {
     local imports
-    imports=$(x86_64-w64-mingw32-objdump -p "target/$target/release/cowatcher-client.exe") || return 1
+    imports=$("$objdump" -p "target/$target/release/cowatcher-client.exe") || return 1
     local bad
-    bad=$(grep 'DLL Name:' <<<"$imports" | grep -iE 'libgcc|libwinpthread|libstdc\+\+')
+    bad=$(grep 'DLL Name:' <<<"$imports" | grep -iE 'libgcc|libwinpthread|libstdc\+\+|vcruntime|msvcp|ucrtbase|api-ms-win-crt-')
     if [[ -n "$bad" ]]; then
         echo "$bad"
         return 1
@@ -51,6 +74,6 @@ no_mingw_dlls() {
 
 step clippy cargo clippy -p adapter-player-mpv -p bin-client --target "$target" --all-targets --quiet --message-format short -- -D warnings
 step build cargo build -p bin-client --target "$target" --release --quiet
-step dlls no_mingw_dlls
+step dlls no_runtime_dlls
 
 exit $failed

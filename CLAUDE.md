@@ -73,15 +73,19 @@ dependencies diverge.
 The toolchain is pinned in `rust-toolchain.toml` (rustup picks it up
 automatically); edition 2024 needs 1.85+. Building also needs a C linker
 (`sudo apt install build-essential` on Ubuntu), and running the client needs
-`mpv`. Cross-compiling the Windows client needs `mingw-w64` (`sudo apt
-install mingw-w64`); rustup installs the target from `rust-toolchain.toml`.
+`mpv`. Building the Windows client on Linux cross-compiles it and needs
+`mingw-w64` (`sudo apt install mingw-w64`). On Windows, building needs the
+Visual Studio Build Tools with the "Desktop development with C++" workload
+(the MSVC linker and Windows SDK), and the scripts run in Git Bash with
+Python 3 on `PATH`. rustup installs the targets and `llvm-tools` from
+`rust-toolchain.toml`.
 
 ## Commands
 
 ```
 scripts/check.sh      # fmt, clippy (-D warnings), test, dependency direction
 scripts/check.sh -v   # same, with the output of passing steps
-scripts/check-windows.sh   # Windows client: clippy, release build, no MinGW DLLs
+scripts/check-windows.sh   # Windows client for this host (MinGW on Linux, MSVC on Windows): clippy, release build, runtime DLLs
 ```
 
 `check.sh` prints one line per passing step and the full output only of a

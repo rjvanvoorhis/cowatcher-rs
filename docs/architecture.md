@@ -57,8 +57,9 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    follow-up (a `MediaPlayer` port method).
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
-   The Windows build itself is done (plan 013): `scripts/check-windows.sh`
-   cross-compiles the client; the zip is still to do.
+   The Windows build itself is done (plans 013, 014):
+   `scripts/check-windows.sh` builds the client on Linux or Windows; the zip
+   is still to do.
 
 ## Behaviors
 
@@ -283,7 +284,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux, and Windows by cross-compile) |
+| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows) |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -480,9 +481,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   executable per platform with no runtime to install. Embedding the video in
   the app window (mpv's `--wid` or libmpv) is deferred: much more platform
   work for little gain with two users.
-- **Client targets: Linux and Windows** (user decision). Windows builds are
-  cross-compiled (`x86_64-pc-windows-gnu`) or built in CI, and packaged as a
-  zip with `mpv.exe`.
+- **Client targets: Linux and Windows** (user decision). Windows builds come
+  from either host (plan 014): cross-compiled with MinGW on Linux or built
+  natively with MSVC on Windows, and packaged as a zip with `mpv.exe`.
 - **Media fingerprint: file size plus a hash of sampled chunks** (user
   decision: shared, byte-identical copies). Hashing the full file would be
   slow on multi-GB files, and identical copies make sampling safe. A
@@ -528,8 +529,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   compiled in, so the OS certificate store doesn't matter. The
   `rustls-tls-webpki-roots` feature of tokio-tungstenite brings no crypto
   provider, so `WsGateway::connect` installs aws-lc-rs explicitly (ring's
-  `default_provider` is deprecated). The cross-compile to
-  `x86_64-pc-windows-gnu` works (plan 013), so native-tls is not needed.
+  `default_provider` is deprecated). aws-lc-rs builds for
+  Windows both by the MinGW cross-compile (plan 013) and natively with MSVC
+  (plan 014), so native-tls is not needed.
 - **Whole-system tests live in a test-only crate, `bin-e2e`** (user
   decision, plan 007). Adapters may not depend on each other, dev
   dependencies included, so a test that needs both WebSocket adapters goes
@@ -674,9 +676,7 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   alone. rustls's default features turn on its `prebuilt-nasm`, so it
   needs no nasm or cmake. The `.exe` imports only Windows system DLLs,
   so the zip holds just the client and `mpv.exe`.
-  `scripts/check-windows.sh` checks clippy, the release build, and the
-  DLL imports. It is kept out of `check.sh` because not every machine
-  has MinGW.
+  Plan 014 added the native MSVC build (next decision).
 - **On Windows the mpv adapter uses a named pipe** (plan 013),
   `\\.\pipe\cowatcher-mpv-<pid>-<n>`. The only platform code is the
   stream type, its open call, the default name, and skipping the
@@ -686,6 +686,24 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   013): `mpv` plus the platform's exe suffix in `current_exe()`'s folder,
   else `mpv` on `PATH`. Where the zip puts mpv is a packaging decision,
   so the lookup lives in the composition root, not the adapter.
+- **The Windows `.exe` is built per host, with a static C runtime on
+  MSVC** (plan 014, user decision over always-MSVC or always-MinGW).
+  - On Linux, `scripts/check-windows.sh` cross-compiles
+    `x86_64-pc-windows-gnu` with MinGW. On Windows, it builds
+    `x86_64-pc-windows-msvc` natively.
+  - `.cargo/config.toml` sets `+crt-static` for the MSVC target. Without
+    it, the `.exe` imports `VCRUNTIME140.dll` and the `api-ms-win-crt-*`
+    DLLs and won't start without the Visual C++ runtime. The setting
+    applies to native dev builds on Windows too, which pass unchanged.
+  - Both builds import only Windows system DLLs, so either can go in the
+    zip. The two `.exe`s differ, so the zip depends on which host built
+    it.
+  - The DLL check uses `llvm-objdump` from rustup's `llvm-tools` on both
+    hosts. It fails on MinGW runtime DLLs (`libgcc`, `libwinpthread`,
+    `libstdc++`) and MSVC runtime DLLs (`vcruntime`, `msvcp`,
+    `ucrtbase`, `api-ms-win-crt-*`).
+  - The script stays out of `check.sh`: the release build is slow and
+    needs per-host tooling.
 
 ## Open questions
 
