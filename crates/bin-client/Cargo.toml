@@ -1,0 +1,24 @@
+[package]
+name = "bin-client"
+description = "Composition root for the Cowatcher client (command line)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cowatcher-client"
+path = "src/main.rs"
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+adapter-ws-client.workspace = true
+adapter-player-mpv.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "sync", "fs"] }
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

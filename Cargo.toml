@@ -29,6 +29,7 @@ app = { path = "crates/app" }
 protocol = { path = "crates/protocol" }
 adapter-ws-server = { path = "crates/adapter-ws-server" }
 adapter-ws-client = { path = "crates/adapter-ws-client" }
+adapter-player-mpv = { path = "crates/adapter-player-mpv" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -30,8 +30,9 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–007 are done: the full server side, the client's pure sync
-logic, the client `app` layer, and the client WebSocket adapter. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+Plans 001–009 are done: the full server side, the client's pure sync
+logic, the client `app` layer, the client WebSocket and mpv adapters, and a
+command-line client. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
@@ -44,9 +45,10 @@ logic, the client `app` layer, and the client WebSocket adapter. Next, in order 
    tested against a live mpv. The Windows named pipe and finding `mpv.exe`
    next to the client are a follow-up (`connection::run` is already generic
    over the stream).
-4. **A minimal command-line `bin-client` on Linux**
-   (`cowatcher-client --join CODE --file PATH`), to test real sync over the
-   NZ link before any GUI.
+4. **A minimal command-line `bin-client` on Linux** [done] (plan 009):
+   `cowatcher-client --name NAME --file PATH [--join CODE]`, to test real
+   sync over the NZ link before any GUI. Playback is controlled in the mpv
+   window. Two-window sync with a display is still to be checked by hand.
 5. **`adapter-fingerprint`, a server passphrase (needed before
    deployment), and chat.**
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
@@ -70,8 +72,8 @@ logic, the client `app` layer, and the client WebSocket adapter. Next, in order 
 Use cases don't know who invoked them. The server's WebSocket adapter drives
 server use cases. On the client, the client use cases are methods of one
 `app::client::session::ClientSession`, driven by `ClientInput`s (server
-events, player events, UI requests, a timer tick) that `bin-client` merges
-into one channel (see Decisions).
+events, player events, UI requests, a timer tick) that `bin-client` picks
+one at a time with `tokio::select!` (see Decisions).
 
 ## Domain model
 
@@ -271,7 +273,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` | client | [next] |
+| `bin-client` (binary `cowatcher-client`; `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`) | client | [done] on Linux (command line) |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -475,9 +477,10 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   enum** (user decision, plan 006). Applying updates, handling player
   events, drift correction, and offset estimation share mutable state, so
   they are methods of one struct with `handle(ClientInput)`, not one struct
-  per use case as on the server. `bin-client` merges server events, player
-  events, UI requests, and a timer tick into one mpsc channel and calls
-  `handle` in a loop.
+  per use case as on the server. `bin-client` picks the next input from
+  server events, player events, UI requests, and a timer tick with one
+  `tokio::select!` per loop iteration and calls `handle` with it (see the
+  plan 009 decision below).
 - **In-room client requests return once queued and are answered later**
   (user decision, plan 006). Only creating and joining a room wait for the
   reply. `accepted`, `error`, and `time_pong` come back as inputs, so the
@@ -500,8 +503,8 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   file** (plan 006); otherwise the session holds it paused, ignores its user
   events, and reports `Notice::MediaMismatch` when the room switches to
   another item. The host's file becomes the room's only item and is
-  selected right after creation. A joiner joins before opening the player,
-  so a wrong code fails before mpv starts.
+  selected right after creation. `ClientSession::join` takes the player,
+  so mpv is already running when the join is sent (see plan 009 below).
 
 - **Client TLS: rustls with its default provider (aws-lc-rs) and webpki
   roots** (user decision, plan 007). Clients reach the server through
@@ -525,7 +528,7 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **Connecting is not part of `SessionGateway`** (plan 007).
   `WsGateway::connect(url)` does the TCP/TLS/WebSocket handshake and
   `hello`/`welcome` within `CONNECT_TIMEOUT` (10 s) and returns the gateway
-  plus an event receiver that `bin-client` merges into its input channel.
+  plus an event receiver that `bin-client`'s loop selects over.
   One task owns the socket (no `split()`), so tungstenite answers Ping
   frames while it reads, and events arrive in wire order.
 - **Any server output the client adapter can't map is a protocol
@@ -572,6 +575,33 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   unparseable lines and replies to unknown ids are logged and ignored. This
   is the opposite of the ws-client rule, because mpv is an external program
   whose versions vary.
+
+- **Without `--join`, `cowatcher-client` creates a room** (user decision,
+  plan 009) and prints `Room code: <CODE>` on stdout (logs go to stderr).
+  With `--join CODE` it joins that room instead. Only a client can create a
+  room, so a join-only command line could never be used on its own.
+- **A stopgap fingerprint, `size:<bytes>`** (user decision, plan 009):
+  `SizeFingerprinter` in `bin-client` implements `MediaFingerprinter` from
+  the file's size until `adapter-fingerprint` (roadmap 5) replaces it.
+  Byte-identical copies always match; a different file of the same size
+  would match too. Like `bin-server`'s `ServerIds` and `MonotonicClock`, it
+  implements a port and belongs to no adapter yet.
+- **One `tokio::select!` per loop iteration in place of one mpsc channel**
+  (plan 009; idiomatic Rust over the earlier wording). `event_loop::run`
+  selects (biased: shutdown, server, player, tick) one input, then awaits
+  `handle` outside the `select!`, so no half-handled input is cancelled.
+  The result is the same single ordered stream of `ClientInput`s, without
+  forwarding tasks or a third channel. A server channel that ends without
+  `Disconnected` is treated as `Disconnected`. Any `PlayerError::Exited`
+  ends the session normally (window closed), so a closed window and Ctrl-C
+  both exit 0, and a lost connection exits 1.
+- **mpv starts before the join** (plan 009). `ClientSession::join` takes
+  the player, so `bin-client` starts mpv before joining, and a room code
+  that parses but doesn't exist briefly opens and closes the mpv window. A
+  code that doesn't parse fails before anything starts. Not worth
+  restructuring `app` for. After the session ends, `main` drains the
+  player's event channel (up to 3 s) so the adapter can reap mpv and
+  remove its socket before the runtime shuts down.
 
 ## Open questions
 
