@@ -6,6 +6,7 @@ mod ids;
 
 use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
 use anyhow::Context;
+use app::server::add_media::AddMedia;
 use app::server::create_room::CreateRoom;
 use app::server::disconnect_member::DisconnectMember;
 use app::server::expire_member::ExpireMember;
@@ -68,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
         disconnect_member: DisconnectMember::new(rooms.clone(), clock.clone(), events.clone()),
         rejoin_room: RejoinRoom::new(rooms.clone(), events.clone()),
         expire_member: ExpireMember::new(rooms.clone(), clock.clone(), events.clone()),
+        add_media: AddMedia::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
         send_chat: SendChat::new(rooms, clock.clone(), events),

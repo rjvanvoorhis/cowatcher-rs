@@ -19,8 +19,8 @@ use protocol::{
 pub(crate) enum Outgoing {
     CreateRoom {
         name: DisplayName,
-        media: Vec<MediaItem>,
     },
+    AddMedia(MediaItem),
     JoinRoom {
         code: RoomCode,
         name: DisplayName,
@@ -53,17 +53,13 @@ pub(crate) enum MappingError {
 /// Builds the wire message for `outgoing` with the given request id.
 pub(crate) fn client_message(request_id: u64, outgoing: Outgoing) -> ClientMessage {
     match outgoing {
-        Outgoing::CreateRoom { name, media } => ClientMessage::CreateRoom {
+        Outgoing::CreateRoom { name } => ClientMessage::CreateRoom {
             request_id,
             display_name: name.as_str().to_owned(),
-            media: media
-                .iter()
-                .map(|item| MediaItemDto {
-                    fingerprint: item.fingerprint().to_string(),
-                    title: item.title().to_string(),
-                    duration_ms: item.duration().0,
-                })
-                .collect(),
+        },
+        Outgoing::AddMedia(item) => ClientMessage::AddMedia {
+            request_id,
+            item: media_to_dto(&item),
         },
         Outgoing::JoinRoom { code, name } => ClientMessage::JoinRoom {
             request_id,
@@ -143,7 +139,15 @@ pub(crate) fn active(
     Ok(ActiveMedia::new(item.fingerprint().clone(), playback))
 }
 
-fn media_item(dto: &MediaItemDto) -> Result<MediaItem, MappingError> {
+fn media_to_dto(item: &MediaItem) -> MediaItemDto {
+    MediaItemDto {
+        fingerprint: item.fingerprint().to_string(),
+        title: item.title().to_string(),
+        duration_ms: item.duration().0,
+    }
+}
+
+pub(crate) fn media_item(dto: &MediaItemDto) -> Result<MediaItem, MappingError> {
     Ok(MediaItem::new(
         MediaFingerprint::parse(&dto.fingerprint)?,
         MediaTitle::parse(&dto.title)?,
@@ -251,14 +255,17 @@ mod tests {
     fn client_message_table() {
         let table = [
             (
-                Outgoing::CreateRoom {
-                    name: name("Ana"),
-                    media: vec![film()],
-                },
+                Outgoing::CreateRoom { name: name("Ana") },
                 ClientMessage::CreateRoom {
                     request_id: 7,
                     display_name: "Ana".into(),
-                    media: vec![film_dto()],
+                },
+            ),
+            (
+                Outgoing::AddMedia(film()),
+                ClientMessage::AddMedia {
+                    request_id: 7,
+                    item: film_dto(),
                 },
             ),
             (

@@ -2,6 +2,7 @@
 
 use domain::chat::ChatMessage;
 use domain::ids::{MemberId, ReconnectToken, RoomCode};
+use domain::media::MediaItem;
 use domain::member::Member;
 use domain::room::{ActiveMedia, Revision, Room};
 use domain::time::ServerInstant;
@@ -151,6 +152,8 @@ pub enum RoomEvent {
         member: MemberId,
         revision: Revision,
     },
+    /// The host added `item`; the room is now at `revision`.
+    MediaAdded { item: MediaItem, revision: Revision },
     /// The active item or its playback changed; `active` is the new value.
     PlaybackChanged {
         active: Option<ActiveMedia>,

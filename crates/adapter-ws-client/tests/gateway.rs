@@ -257,17 +257,49 @@ async fn a_wrong_passphrase_is_its_own_connect_error() {
     }
 }
 
+fn empty_snapshot() -> RoomSnapshot {
+    RoomSnapshot {
+        media: vec![],
+        ..snapshot(0, vec![member_dto(1, "Ana")], None)
+    }
+}
+
+/// Creates a room as Ana (member 1) with the server replying an empty
+/// snapshot at revision 0. The next request id is 2.
+async fn created() -> (WsGateway, mpsc::Receiver<ServerEvent>, Server) {
+    let (gateway, events, mut server) = connected().await;
+    let create = gateway.create_room(name("Ana"));
+    let script = async {
+        assert!(matches!(
+            recv(&mut server).await,
+            ClientMessage::CreateRoom { request_id: 1, .. }
+        ));
+        send(
+            &mut server,
+            &ServerMessage::RoomCreated {
+                request_id: 1,
+                member_id: 1,
+                reconnect_token: "token-1".into(),
+                room: empty_snapshot(),
+            },
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(create, script);
+    result.unwrap();
+    (gateway, events, server)
+}
+
 #[tokio::test]
 async fn create_room_returns_the_snapshot() {
     let (gateway, mut events, mut server) = connected().await;
-    let create = gateway.create_room(name("Ana"), vec![film()]);
+    let create = gateway.create_room(name("Ana"));
     let script = async {
         assert_eq!(
             recv(&mut server).await,
             ClientMessage::CreateRoom {
                 request_id: 1,
                 display_name: "Ana".into(),
-                media: vec![film_dto()],
             }
         );
         send(
@@ -276,7 +308,7 @@ async fn create_room_returns_the_snapshot() {
                 request_id: 1,
                 member_id: 1,
                 reconnect_token: "token-1".into(),
-                room: snapshot(0, vec![member_dto(1, "Ana")], None),
+                room: empty_snapshot(),
             },
         )
         .await;
@@ -294,12 +326,73 @@ async fn create_room_returns_the_snapshot() {
                 name: name("Ana")
             }],
             disconnected: vec![],
-            media: vec![film()],
+            media: vec![],
             active: None,
             chat: vec![],
         }
     );
     assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn an_added_item_can_become_active() {
+    let (gateway, mut events, mut server) = created().await;
+    gateway.add_media(film()).await.unwrap();
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::AddMedia {
+            request_id: 2,
+            item: film_dto(),
+        }
+    );
+    send(
+        &mut server,
+        &ServerMessage::Accepted {
+            request_id: 2,
+            revision: 1,
+        },
+    )
+    .await;
+    send(
+        &mut server,
+        &ServerMessage::MediaAdded {
+            revision: 1,
+            item: film_dto(),
+        },
+    )
+    .await;
+    send(
+        &mut server,
+        &ServerMessage::PlaybackChanged {
+            revision: 2,
+            active: Some(film_paused_at_0()),
+        },
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Accepted {
+            revision: Revision(1)
+        })
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Update(RoomUpdate::MediaAdded {
+            item: film(),
+            revision: Revision(1),
+        }))
+    );
+    // Without the adapter's list growing, this would be a violation.
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Update(RoomUpdate::PlaybackChanged {
+            active: Some(ActiveMedia::new(
+                film().fingerprint().clone(),
+                PlaybackState::paused(Millis(0), Millis(5_400_000)).unwrap(),
+            )),
+            revision: Revision(2),
+        }))
+    );
 }
 
 #[tokio::test]
@@ -499,13 +592,22 @@ async fn violations_disconnect() {
             sent_at_server_ms: 50_000,
         },
     };
-    for case in 0..4 {
+    let bad_media = ServerMessage::MediaAdded {
+        revision: 3,
+        item: MediaItemDto {
+            fingerprint: "x".into(),
+            title: "X".into(),
+            duration_ms: 0,
+        },
+    };
+    for case in 0..5 {
         let (_gateway, mut events, mut server) = joined(2).await;
         match case {
             0 => send_text(&mut server, "{nope").await,
             1 => send(&mut server, &playback_other).await,
             2 => send(&mut server, &welcome).await,
-            _ => send(&mut server, &bad_chat).await,
+            3 => send(&mut server, &bad_chat).await,
+            _ => send(&mut server, &bad_media).await,
         }
         assert_eq!(
             next_event(&mut events).await,

@@ -42,6 +42,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
     /// # Examples
     ///
     /// ```
+    /// use app::server::add_media::AddMedia;
     /// use app::server::create_room::{CreateRoom, CreateRoomRequest};
     /// use app::server::join_room::{JoinRoom, JoinRoomRequest};
     /// use app::server::ports::RoomEvent;
@@ -65,9 +66,10 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("A")?, Millis(90_000))?;
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, domain::ids::LinkId(1), ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")? }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
+    /// AddMedia::new(&rooms, &events).execute(&code, created.host, item).await?;
     /// JoinRoom::new(&rooms, ids, &events)
     ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, domain::ids::LinkId(2), ())
     ///     .await?;
@@ -76,14 +78,14 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
     /// let revision = SubmitIntent::new(&rooms, &clock, &events)
     ///     .execute(&code, MemberId(2), PlaybackIntent::Play)
     ///     .await?;
-    /// assert_eq!(revision, Revision(3));
+    /// assert_eq!(revision, Revision(4));
     /// let deliveries = events.deliveries();
     /// let last = deliveries.last().expect("a delivery");
     /// assert_eq!(last.to, vec![MemberId(1), MemberId(2)]);
     /// let RoomEvent::PlaybackChanged { active: Some(active), revision } = &last.event else {
     ///     panic!("expected PlaybackChanged");
     /// };
-    /// assert_eq!(*revision, Revision(3));
+    /// assert_eq!(*revision, Revision(4));
     /// assert_eq!(
     ///     active.playback().phase(),
     ///     Phase::Playing { from: Millis(0), since: ServerInstant(50_000) },
@@ -111,7 +113,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
     /// let events = RecordingEvents::new();
     /// let clock = ManualClock::new(ServerInstant(0));
     /// let created = CreateRoom::new(&rooms, SequentialIds::new(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")? }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let result = SubmitIntent::new(&rooms, &clock, &events)
     ///     .execute(created.room.code(), created.host, PlaybackIntent::Play)
@@ -152,6 +154,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::add_media::AddMedia;
     use crate::server::create_room::{CreateRoom, CreateRoomRequest};
     use crate::server::join_room::{JoinRoom, JoinRoomRequest};
     use crate::server::select_media::SelectMedia;
@@ -172,7 +175,6 @@ mod tests {
             .execute(
                 CreateRoomRequest {
                     host_name: DisplayName::parse("Ana").unwrap(),
-                    media: vec![item],
                 },
                 domain::ids::LinkId(1),
                 (),
@@ -180,6 +182,10 @@ mod tests {
             .await
             .unwrap();
         let code = created.room.code().clone();
+        AddMedia::new(&rooms, &events)
+            .execute(&code, created.host, item)
+            .await
+            .unwrap();
         JoinRoom::new(&rooms, ids, &events)
             .execute(
                 JoinRoomRequest {

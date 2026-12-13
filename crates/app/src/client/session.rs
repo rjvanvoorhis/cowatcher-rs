@@ -135,9 +135,9 @@ pub struct ClientSession<G, P, C> {
 }
 
 impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> ClientSession<G, P, C> {
-    /// Creates a room whose only item is the local file, selects it, and
-    /// starts the clock pings. The player is loaded first (its duration is
-    /// part of the item).
+    /// Creates a room, adds the local file as its item and selects it,
+    /// then starts the clock pings. The player is loaded first (its duration
+    /// is part of the item).
     ///
     /// # Examples
     ///
@@ -164,7 +164,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///     host: MemberId(1),
     ///     revision: Revision(0),
     ///     members: vec![ana.clone()],
-    ///     media: vec![item.clone()],
+    ///     media: vec![],
     ///     active: None,
     ///     chat: vec![],
     /// })));
@@ -177,7 +177,8 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// )
     /// .await?;
     /// let mut expected = vec![
-    ///     GatewayCall::CreateRoom { name: ana.name, media: vec![item] },
+    ///     GatewayCall::CreateRoom { name: ana.name },
+    ///     GatewayCall::AddMedia(item),
     ///     GatewayCall::SelectMedia(Some(film)),
     /// ];
     /// expected.extend(vec![GatewayCall::Ping(LocalInstant(1_000)); INITIAL_PINGS]);
@@ -228,10 +229,12 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
         let duration = player.load(&request.file).await?;
         let local = fingerprinter.fingerprint(&request.file).await?;
         let item = MediaItem::new(local.clone(), request.title, duration)?;
-        let parts = gateway.create_room(request.name, vec![item]).await?;
+        let parts = gateway.create_room(request.name).await?;
         let view = RoomView::new(parts)?;
         let last_ping = clock.now();
         let mut session = Self::build(gateway, player, clock, view, local, last_ping);
+        session.gateway.add_media(item).await?;
+        session.pending.sent();
         session
             .gateway
             .select_media(Some(session.local.clone()))

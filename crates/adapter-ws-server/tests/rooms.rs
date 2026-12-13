@@ -7,6 +7,7 @@
 )]
 
 use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
+use app::server::add_media::AddMedia;
 use app::server::create_room::CreateRoom;
 use app::server::disconnect_member::DisconnectMember;
 use app::server::expire_member::ExpireMember;
@@ -70,6 +71,7 @@ async fn start_with(
         disconnect_member: DisconnectMember::new(rooms.clone(), clock.clone(), events.clone()),
         rejoin_room: RejoinRoom::new(rooms.clone(), events.clone()),
         expire_member: ExpireMember::new(rooms.clone(), clock.clone(), events.clone()),
+        add_media: AddMedia::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
         send_chat: SendChat::new(rooms.clone(), clock.clone(), events),
@@ -140,11 +142,10 @@ fn item(fingerprint: &str, duration_ms: u64) -> MediaItemDto {
     }
 }
 
-fn create(request_id: u64, name: &str, media: Vec<MediaItemDto>) -> ClientMessage {
+fn create(request_id: u64, name: &str) -> ClientMessage {
     ClientMessage::CreateRoom {
         request_id,
         display_name: name.into(),
-        media,
     }
 }
 
@@ -176,11 +177,7 @@ async fn ready(addr: SocketAddr) -> Client {
 async fn hello_then_create_room() {
     let (addr, rooms) = start().await;
     let mut client = ready(addr).await;
-    send(
-        &mut client,
-        &create(1, "  Ana  ", vec![item("sha256:abc", 5_400_000)]),
-    )
-    .await;
+    send(&mut client, &create(1, "  Ana  ")).await;
     assert_eq!(
         recv(&mut client).await,
         ServerMessage::RoomCreated {
@@ -196,7 +193,7 @@ async fn hello_then_create_room() {
                     display_name: "Ana".into()
                 }],
                 disconnected: vec![],
-                media: vec![item("sha256:abc", 5_400_000)],
+                media: vec![],
                 active: None,
                 chat: vec![],
             },
@@ -209,7 +206,7 @@ async fn hello_then_create_room() {
 async fn create_before_hello() {
     let (addr, _rooms) = start().await;
     let mut client = connect(addr).await;
-    send(&mut client, &create(1, "Ana", vec![])).await;
+    send(&mut client, &create(1, "Ana")).await;
     expect_error(recv(&mut client).await, Some(1), &ErrorCode::HelloRequired);
     send(&mut client, &hello()).await;
     assert_eq!(
@@ -251,7 +248,7 @@ async fn the_right_passphrase_is_welcomed() {
             protocol_version: 1
         }
     );
-    send(&mut client, &create(1, "Ana", vec![])).await;
+    send(&mut client, &create(1, "Ana")).await;
     assert!(matches!(
         recv(&mut client).await,
         ServerMessage::RoomCreated { .. }
@@ -280,7 +277,7 @@ async fn a_missing_passphrase_closes() {
 async fn requests_before_hello_still_need_hello() {
     let addr = start_protected().await;
     let mut client = connect(addr).await;
-    send(&mut client, &create(1, "Ana", vec![])).await;
+    send(&mut client, &create(1, "Ana")).await;
     expect_error(recv(&mut client).await, Some(1), &ErrorCode::HelloRequired);
     send(&mut client, &hello_with(Some(SECRET))).await;
     assert_eq!(
@@ -336,11 +333,7 @@ async fn malformed_text() {
 async fn invalid_requests() {
     let (addr, rooms) = start().await;
     let mut client = ready(addr).await;
-    let cases = [
-        (10, create(10, "   ", vec![])),
-        (11, create(11, "Ana", vec![item("a", 1), item("a", 2)])),
-        (12, create(12, "Ana", vec![item("a", 0)])),
-    ];
+    let cases = [(10, create(10, "   "))];
     for (id, message) in cases {
         send(&mut client, &message).await;
         expect_error(
@@ -356,12 +349,12 @@ async fn invalid_requests() {
 async fn second_create_is_refused() {
     let (addr, rooms) = start().await;
     let mut client = ready(addr).await;
-    send(&mut client, &create(1, "Ana", vec![])).await;
+    send(&mut client, &create(1, "Ana")).await;
     assert!(matches!(
         recv(&mut client).await,
         ServerMessage::RoomCreated { .. }
     ));
-    send(&mut client, &create(2, "Ana", vec![])).await;
+    send(&mut client, &create(2, "Ana")).await;
     expect_error(recv(&mut client).await, Some(2), &ErrorCode::AlreadyInRoom);
     assert_eq!(rooms.len(), 1);
 }
@@ -370,7 +363,7 @@ async fn second_create_is_refused() {
 async fn leaving_deletes_the_room() {
     let (addr, rooms) = start().await;
     let mut client = ready(addr).await;
-    send(&mut client, &create(1, "Ana", vec![])).await;
+    send(&mut client, &create(1, "Ana")).await;
     assert!(matches!(
         recv(&mut client).await,
         ServerMessage::RoomCreated { .. }
@@ -394,12 +387,12 @@ async fn leaving_deletes_the_room() {
 async fn two_connections_two_rooms() {
     let (addr, rooms) = start().await;
     let mut first = ready(addr).await;
-    send(&mut first, &create(1, "Ana", vec![])).await;
+    send(&mut first, &create(1, "Ana")).await;
     let mut second = ready(addr).await;
     let ServerMessage::RoomCreated { room: a, .. } = recv(&mut first).await else {
         panic!("expected room_created");
     };
-    send(&mut second, &create(1, "Bo", vec![])).await;
+    send(&mut second, &create(1, "Bo")).await;
     let ServerMessage::RoomCreated { room: b, .. } = recv(&mut second).await else {
         panic!("expected room_created");
     };
@@ -426,7 +419,7 @@ fn member(id: u64, name: &str) -> MemberDto {
 /// Connects, says hello, and creates a room; returns the client.
 async fn host(addr: SocketAddr, name: &str) -> Client {
     let mut client = ready(addr).await;
-    send(&mut client, &create(1, name, vec![])).await;
+    send(&mut client, &create(1, name)).await;
     assert!(matches!(
         recv(&mut client).await,
         ServerMessage::RoomCreated { .. }
@@ -609,6 +602,14 @@ fn changed(revision: u64, playback: PlaybackDto) -> ServerMessage {
     }
 }
 
+fn add(request_id: u64, item: MediaItemDto) -> ClientMessage {
+    ClientMessage::AddMedia { request_id, item }
+}
+
+fn added(revision: u64, item: MediaItemDto) -> ServerMessage {
+    ServerMessage::MediaAdded { revision, item }
+}
+
 fn accepted(request_id: u64, revision: u64) -> ServerMessage {
     ServerMessage::Accepted {
         request_id,
@@ -620,19 +621,16 @@ fn paused(at_ms: u64) -> PlaybackDto {
     PlaybackDto::Paused { at_ms }
 }
 
-/// Ana creates a room with one item, Bo joins, and Ana's `member_joined` is
-/// drained. The room's revision is 1.
+/// Ana creates a room and adds one item, Bo joins, and Ana's `member_joined`
+/// is drained. The room's revision is 2.
 async fn room_with_item(addr: SocketAddr) -> (Client, Client) {
-    let mut ana = ready(addr).await;
-    send(
-        &mut ana,
-        &create(1, "Ana", vec![item("sha256:abc", 5_400_000)]),
-    )
-    .await;
-    assert!(matches!(
+    let mut ana = host(addr, "Ana").await;
+    send(&mut ana, &add(2, item("sha256:abc", 5_400_000))).await;
+    assert_eq!(recv(&mut ana).await, accepted(2, 1));
+    assert_eq!(
         recv(&mut ana).await,
-        ServerMessage::RoomCreated { .. }
-    ));
+        added(1, item("sha256:abc", 5_400_000))
+    );
     let (bo, reply) = joiner(addr, "Bo").await;
     assert!(matches!(reply, ServerMessage::RoomJoined { .. }));
     assert!(matches!(
@@ -647,9 +645,9 @@ async fn host_selects_media() {
     let (addr, _rooms) = start().await;
     let (mut ana, mut bo) = room_with_item(addr).await;
     send(&mut ana, &select(4, Some("sha256:abc"))).await;
-    assert_eq!(recv(&mut ana).await, accepted(4, 2));
-    assert_eq!(recv(&mut ana).await, changed(2, paused(0)));
-    assert_eq!(recv(&mut bo).await, changed(2, paused(0)));
+    assert_eq!(recv(&mut ana).await, accepted(4, 3));
+    assert_eq!(recv(&mut ana).await, changed(3, paused(0)));
+    assert_eq!(recv(&mut bo).await, changed(3, paused(0)));
 }
 
 #[tokio::test]
@@ -667,15 +665,15 @@ async fn member_plays_pauses_seeks() {
         from_ms: 0,
         since_server_ms: 51_234,
     };
-    assert_eq!(recv(&mut bo).await, accepted(5, 3));
-    assert_eq!(recv(&mut bo).await, changed(3, playing.clone()));
-    assert_eq!(recv(&mut ana).await, changed(3, playing));
+    assert_eq!(recv(&mut bo).await, accepted(5, 4));
+    assert_eq!(recv(&mut bo).await, changed(4, playing.clone()));
+    assert_eq!(recv(&mut ana).await, changed(4, playing));
 
     clock.advance(Millis(10_000));
     send(&mut ana, &ClientMessage::Pause { request_id: 6 }).await;
-    assert_eq!(recv(&mut ana).await, accepted(6, 4));
-    assert_eq!(recv(&mut ana).await, changed(4, paused(10_000)));
-    assert_eq!(recv(&mut bo).await, changed(4, paused(10_000)));
+    assert_eq!(recv(&mut ana).await, accepted(6, 5));
+    assert_eq!(recv(&mut ana).await, changed(5, paused(10_000)));
+    assert_eq!(recv(&mut bo).await, changed(5, paused(10_000)));
 
     send(
         &mut bo,
@@ -685,9 +683,9 @@ async fn member_plays_pauses_seeks() {
         },
     )
     .await;
-    assert_eq!(recv(&mut bo).await, accepted(7, 5));
-    assert_eq!(recv(&mut bo).await, changed(5, paused(60_000)));
-    assert_eq!(recv(&mut ana).await, changed(5, paused(60_000)));
+    assert_eq!(recv(&mut bo).await, accepted(7, 6));
+    assert_eq!(recv(&mut bo).await, changed(6, paused(60_000)));
+    assert_eq!(recv(&mut ana).await, changed(6, paused(60_000)));
 }
 
 #[tokio::test]
@@ -700,14 +698,14 @@ async fn noop_is_accepted_without_broadcast() {
     recv(&mut bo).await;
 
     send(&mut ana, &ClientMessage::Pause { request_id: 5 }).await;
-    assert_eq!(recv(&mut ana).await, accepted(5, 2));
+    assert_eq!(recv(&mut ana).await, accepted(5, 3));
     send(&mut ana, &ClientMessage::Play { request_id: 6 }).await;
-    assert_eq!(recv(&mut ana).await, accepted(6, 3));
+    assert_eq!(recv(&mut ana).await, accepted(6, 4));
     // Bo's next message is the play broadcast: nothing was sent for the no-op.
     assert_eq!(
         recv(&mut bo).await,
         changed(
-            3,
+            4,
             PlaybackDto::Playing {
                 from_ms: 0,
                 since_server_ms: 50_000
@@ -727,10 +725,10 @@ async fn clear_selection() {
 
     send(&mut ana, &select(5, None)).await;
     let cleared = ServerMessage::PlaybackChanged {
-        revision: 3,
+        revision: 4,
         active: None,
     };
-    assert_eq!(recv(&mut ana).await, accepted(5, 3));
+    assert_eq!(recv(&mut ana).await, accepted(5, 4));
     assert_eq!(recv(&mut ana).await, cleared);
     assert_eq!(recv(&mut bo).await, cleared);
 }
@@ -750,7 +748,7 @@ async fn playback_errors() {
     expect_error(recv(&mut ana).await, Some(3), &ErrorCode::InvalidRequest);
 
     send(&mut ana, &select(4, Some("sha256:abc"))).await;
-    assert_eq!(recv(&mut ana).await, accepted(4, 2));
+    assert_eq!(recv(&mut ana).await, accepted(4, 3));
     recv(&mut ana).await;
 
     send(
@@ -771,7 +769,7 @@ async fn playback_errors() {
         },
     )
     .await;
-    assert_eq!(recv(&mut ana).await, accepted(6, 3));
+    assert_eq!(recv(&mut ana).await, accepted(6, 4));
     recv(&mut ana).await;
     send(&mut ana, &ClientMessage::Play { request_id: 7 }).await;
     expect_error(recv(&mut ana).await, Some(7), &ErrorCode::InvalidRequest);
@@ -861,12 +859,12 @@ async fn chat_is_accepted_then_broadcast_to_everyone() {
     let (mut ana, mut bo) = room_with_item(addr).await;
     clock.set(ServerInstant(51_000));
     send(&mut bo, &chat(5, "  hi Ana ")).await;
-    assert_eq!(recv(&mut bo).await, accepted(5, 1));
+    assert_eq!(recv(&mut bo).await, accepted(5, 2));
     assert_eq!(recv(&mut bo).await, posted(1, 2, "Bo", "hi Ana", 51_000));
     assert_eq!(recv(&mut ana).await, posted(1, 2, "Bo", "hi Ana", 51_000));
 
     send(&mut ana, &chat(6, "hello")).await;
-    assert_eq!(recv(&mut ana).await, accepted(6, 1));
+    assert_eq!(recv(&mut ana).await, accepted(6, 2));
     assert_eq!(recv(&mut ana).await, posted(2, 1, "Ana", "hello", 51_000));
     assert_eq!(recv(&mut bo).await, posted(2, 1, "Ana", "hello", 51_000));
 }
@@ -988,17 +986,17 @@ async fn a_drop_while_playing_pauses_the_room() {
     let (addr, _rooms, clock) = start_with_clock().await;
     let (mut ana, mut bo) = room_with_item(addr).await;
     send(&mut ana, &select(4, Some("sha256:abc"))).await;
-    assert_eq!(recv(&mut ana).await, accepted(4, 2));
+    assert_eq!(recv(&mut ana).await, accepted(4, 3));
     recv(&mut ana).await;
     recv(&mut bo).await;
     send(&mut ana, &ClientMessage::Play { request_id: 5 }).await;
-    assert_eq!(recv(&mut ana).await, accepted(5, 3));
+    assert_eq!(recv(&mut ana).await, accepted(5, 4));
     recv(&mut ana).await;
     clock.advance(Millis(5_000));
     bo.close(None).await.unwrap();
     drop(bo);
-    assert_eq!(recv(&mut ana).await, disconnected(4, 2));
-    assert_eq!(recv(&mut ana).await, changed(5, paused(5_000)));
+    assert_eq!(recv(&mut ana).await, disconnected(5, 2));
+    assert_eq!(recv(&mut ana).await, changed(6, paused(5_000)));
 }
 
 #[tokio::test]
@@ -1090,4 +1088,64 @@ async fn an_idle_connection_is_closed() {
     let (addr, _rooms, _clock) = start_timed(timing).await;
     let mut client = ready(addr).await;
     expect_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn host_adds_media_and_everyone_hears() {
+    let (addr, _rooms) = start().await;
+    let (mut ana, mut bo) = ana_and_bo(addr).await;
+    send(&mut ana, &add(3, item("sha256:abc", 5_400_000))).await;
+    assert_eq!(recv(&mut ana).await, accepted(3, 2));
+    assert_eq!(
+        recv(&mut ana).await,
+        added(2, item("sha256:abc", 5_400_000))
+    );
+    assert_eq!(recv(&mut bo).await, added(2, item("sha256:abc", 5_400_000)));
+
+    let (_cy, reply) = joiner(addr, "Cy").await;
+    let ServerMessage::RoomJoined { room, .. } = reply else {
+        panic!("expected RoomJoined, got {reply:?}");
+    };
+    assert_eq!(room.media, vec![item("sha256:abc", 5_400_000)]);
+}
+
+#[tokio::test]
+async fn add_media_errors() {
+    let (addr, _rooms) = start().await;
+    let (mut ana, mut bo) = ana_and_bo(addr).await;
+
+    send(&mut bo, &add(1, item("a", 1))).await;
+    expect_error(recv(&mut bo).await, Some(1), &ErrorCode::NotHost);
+
+    send(&mut ana, &add(2, item("a", 0))).await;
+    expect_error(recv(&mut ana).await, Some(2), &ErrorCode::InvalidRequest);
+    send(&mut ana, &add(3, item("", 1))).await;
+    expect_error(recv(&mut ana).await, Some(3), &ErrorCode::InvalidRequest);
+
+    send(&mut ana, &add(4, item("a", 1))).await;
+    recv(&mut ana).await;
+    recv(&mut ana).await;
+
+    send(&mut ana, &add(5, item("a", 5))).await;
+    expect_error(recv(&mut ana).await, Some(5), &ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn add_media_requires_hello_and_a_room() {
+    let (addr, _rooms) = start().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &add(1, item("a", 1))).await;
+    expect_error(recv(&mut client).await, Some(1), &ErrorCode::HelloRequired);
+
+    let mut client = ready(addr).await;
+    send(&mut client, &add(2, item("a", 1))).await;
+    expect_error(recv(&mut client).await, Some(2), &ErrorCode::NotInRoom);
+}
+
+#[tokio::test]
+async fn malformed_add_media() {
+    let (addr, _rooms) = start().await;
+    let mut client = ready(addr).await;
+    send_text(&mut client, r#"{"type":"add_media","request_id":1}"#).await;
+    expect_error(recv(&mut client).await, None, &ErrorCode::MalformedMessage);
 }

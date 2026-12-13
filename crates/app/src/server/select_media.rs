@@ -34,6 +34,7 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
     /// # Examples
     ///
     /// ```
+    /// use app::server::add_media::AddMedia;
     /// use app::server::create_room::{CreateRoom, CreateRoomRequest};
     /// use app::server::join_room::{JoinRoom, JoinRoomRequest};
     /// use app::server::ports::RoomEvent;
@@ -55,9 +56,10 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("A")?, Millis(90_000))?;
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, domain::ids::LinkId(1), ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")? }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
+    /// AddMedia::new(&rooms, &events).execute(&code, created.host, item).await?;
     /// JoinRoom::new(&rooms, ids, &events)
     ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, domain::ids::LinkId(2), ())
     ///     .await?;
@@ -65,17 +67,17 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
     /// let revision = SelectMedia::new(&rooms, &events)
     ///     .execute(&code, created.host, Some(fp.clone()))
     ///     .await?;
-    /// assert_eq!(revision, Revision(2));
+    /// assert_eq!(revision, Revision(3));
     /// let deliveries = events.deliveries();
     /// let last = deliveries.last().expect("a delivery");
     /// assert_eq!(last.to, vec![MemberId(1), MemberId(2)]);
     /// let RoomEvent::PlaybackChanged { active: Some(active), revision } = &last.event else {
     ///     panic!("expected PlaybackChanged");
     /// };
-    /// assert_eq!(*revision, Revision(2));
+    /// assert_eq!(*revision, Revision(3));
     /// assert_eq!(active.fingerprint(), &fp);
     /// assert_eq!(active.playback().phase(), Phase::Paused { at: Millis(0) });
-    /// assert_eq!(deliveries.len(), 2); // the join, then the selection
+    /// assert_eq!(deliveries.len(), 3); // the add, the join, then the selection
     /// # Ok(()) }
     /// ```
     ///
@@ -100,7 +102,7 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
     /// let ids = Arc::new(SequentialIds::new());
     /// let events = RecordingEvents::new();
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")? }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// JoinRoom::new(&rooms, ids, &events)
@@ -144,6 +146,7 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::add_media::AddMedia;
     use crate::server::create_room::{CreateRoom, CreateRoomRequest};
     use crate::testing::{InMemoryRooms, RecordingEvents, SequentialIds};
     use domain::media::{MediaItem, MediaTitle};
@@ -166,14 +169,18 @@ mod tests {
             .execute(
                 CreateRoomRequest {
                     host_name: DisplayName::parse("Ana").unwrap(),
-                    media: vec![item],
                 },
                 domain::ids::LinkId(1),
                 (),
             )
             .await
             .unwrap();
-        (rooms, events, created.room.code().clone(), created.host, fp)
+        let code = created.room.code().clone();
+        AddMedia::new(&rooms, &events)
+            .execute(&code, created.host, item)
+            .await
+            .unwrap();
+        (rooms, events, code, created.host, fp)
     }
 
     #[tokio::test]
@@ -186,7 +193,7 @@ mod tests {
             .unwrap();
         let again = use_case.execute(&code, host, Some(fp)).await.unwrap();
         assert_eq!(first, again);
-        assert_eq!(events.deliveries().len(), 1);
+        assert_eq!(events.deliveries().len(), 2);
     }
 
     #[tokio::test]
@@ -196,9 +203,9 @@ mod tests {
         use_case.execute(&code, host, Some(fp)).await.unwrap();
         let revision = use_case.execute(&code, host, None).await.unwrap();
         let deliveries = events.deliveries();
-        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries.len(), 3);
         assert_eq!(
-            deliveries[1].event,
+            deliveries[2].event,
             RoomEvent::PlaybackChanged {
                 active: None,
                 revision

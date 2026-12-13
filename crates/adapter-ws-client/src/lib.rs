@@ -218,13 +218,9 @@ impl WsGateway {
 }
 
 impl SessionGateway for WsGateway {
-    async fn create_room(
-        &self,
-        name: DisplayName,
-        media: Vec<MediaItem>,
-    ) -> Result<RoomViewParts, GatewayError> {
+    async fn create_room(&self, name: DisplayName) -> Result<RoomViewParts, GatewayError> {
         let (waiter, reply) = oneshot::channel();
-        self.request(Outgoing::CreateRoom { name, media }, Some(waiter))
+        self.request(Outgoing::CreateRoom { name }, Some(waiter))
             .await?;
         reply.await.map_err(|_| GatewayError::Disconnected)?
     }
@@ -242,6 +238,10 @@ impl SessionGateway for WsGateway {
 
     async fn send_intent(&self, intent: PlaybackIntent) -> Result<(), GatewayError> {
         self.request(Outgoing::Intent(intent), None).await
+    }
+
+    async fn add_media(&self, item: MediaItem) -> Result<(), GatewayError> {
+        self.request(Outgoing::AddMedia(item), None).await
     }
 
     async fn select_media(

@@ -97,11 +97,10 @@ pub enum ServerEvent {
 /// reply. Every other request returns once queued; its reply arrives later
 /// as a [`ServerEvent`]. `Disconnected` once the connection is gone.
 pub trait SessionGateway {
-    /// Creates a room with `media` and returns the snapshot.
+    /// Creates a room (no media) and returns the snapshot.
     fn create_room(
         &self,
         name: DisplayName,
-        media: Vec<MediaItem>,
     ) -> impl Future<Output = Result<RoomViewParts, GatewayError>> + Send;
 
     /// Joins a room and returns the snapshot.
@@ -116,6 +115,9 @@ pub trait SessionGateway {
         &self,
         intent: PlaybackIntent,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send;
+
+    /// Queues adding a media item to the room (host only).
+    fn add_media(&self, item: MediaItem) -> impl Future<Output = Result<(), GatewayError>> + Send;
 
     /// Queues an active-media selection.
     fn select_media(
@@ -138,9 +140,8 @@ impl<P: SessionGateway + Sync> SessionGateway for &P {
     fn create_room(
         &self,
         name: DisplayName,
-        media: Vec<MediaItem>,
     ) -> impl Future<Output = Result<RoomViewParts, GatewayError>> + Send {
-        (**self).create_room(name, media)
+        (**self).create_room(name)
     }
     fn join_room(
         &self,
@@ -154,6 +155,9 @@ impl<P: SessionGateway + Sync> SessionGateway for &P {
         intent: PlaybackIntent,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send {
         (**self).send_intent(intent)
+    }
+    fn add_media(&self, item: MediaItem) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        (**self).add_media(item)
     }
     fn select_media(
         &self,
@@ -176,9 +180,8 @@ impl<P: SessionGateway + Send + Sync> SessionGateway for Arc<P> {
     fn create_room(
         &self,
         name: DisplayName,
-        media: Vec<MediaItem>,
     ) -> impl Future<Output = Result<RoomViewParts, GatewayError>> + Send {
-        (**self).create_room(name, media)
+        (**self).create_room(name)
     }
     fn join_room(
         &self,
@@ -192,6 +195,9 @@ impl<P: SessionGateway + Send + Sync> SessionGateway for Arc<P> {
         intent: PlaybackIntent,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send {
         (**self).send_intent(intent)
+    }
+    fn add_media(&self, item: MediaItem) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        (**self).add_media(item)
     }
     fn select_media(
         &self,

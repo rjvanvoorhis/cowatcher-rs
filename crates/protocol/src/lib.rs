@@ -23,12 +23,17 @@ pub enum ClientMessage {
     CreateRoom {
         request_id: u64,
         display_name: String,
-        media: Vec<MediaItemDto>,
     },
     JoinRoom {
         request_id: u64,
         code: String,
         display_name: String,
+    },
+    /// Host only: add an item to the room's media. Answered with `accepted`,
+    /// then `media_added` goes to every member.
+    AddMedia {
+        request_id: u64,
+        item: MediaItemDto,
     },
     /// `fingerprint: null` clears the active item.
     SelectMedia {
@@ -121,6 +126,12 @@ pub enum ServerMessage {
     Accepted {
         request_id: u64,
         revision: u64,
+    },
+    /// Broadcast: the host added a media item. Goes to every member, the
+    /// requester included, after its `accepted`.
+    MediaAdded {
+        revision: u64,
+        item: MediaItemDto,
     },
     PlaybackChanged {
         revision: u64,
@@ -279,9 +290,19 @@ mod tests {
             &ClientMessage::CreateRoom {
                 request_id: 7,
                 display_name: "Ana".into(),
-                media: vec![item()],
             },
-            r#"{"type":"create_room","request_id":7,"display_name":"Ana","media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}]}"#,
+            r#"{"type":"create_room","request_id":7,"display_name":"Ana"}"#,
+        );
+    }
+
+    #[test]
+    fn add_media() {
+        assert_wire(
+            &ClientMessage::AddMedia {
+                request_id: 8,
+                item: item(),
+            },
+            r#"{"type":"add_media","request_id":8,"item":{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}}"#,
         );
     }
 
@@ -572,6 +593,17 @@ mod tests {
                 revision: 4,
             },
             r#"{"type":"accepted","request_id":6,"revision":4}"#,
+        );
+    }
+
+    #[test]
+    fn media_added() {
+        assert_wire(
+            &ServerMessage::MediaAdded {
+                revision: 1,
+                item: item(),
+            },
+            r#"{"type":"media_added","revision":1,"item":{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}}"#,
         );
     }
 

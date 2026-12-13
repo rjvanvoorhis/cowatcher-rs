@@ -77,15 +77,10 @@ impl LocalClock for ManualLocalClock {
 /// One request a [`FakeGateway`] received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayCall {
-    CreateRoom {
-        name: DisplayName,
-        media: Vec<MediaItem>,
-    },
-    JoinRoom {
-        code: RoomCode,
-        name: DisplayName,
-    },
+    CreateRoom { name: DisplayName },
+    JoinRoom { code: RoomCode, name: DisplayName },
     Intent(PlaybackIntent),
+    AddMedia(MediaItem),
     SelectMedia(Option<MediaFingerprint>),
     Chat(ChatText),
     Ping(LocalInstant),
@@ -167,10 +162,9 @@ impl SessionGateway for FakeGateway {
     fn create_room(
         &self,
         name: DisplayName,
-        media: Vec<MediaItem>,
     ) -> impl Future<Output = Result<RoomViewParts, GatewayError>> + Send {
         let result = self
-            .record(GatewayCall::CreateRoom { name, media })
+            .record(GatewayCall::CreateRoom { name })
             .and_then(|()| self.reply.clone());
         ready(result)
     }
@@ -191,6 +185,10 @@ impl SessionGateway for FakeGateway {
         intent: PlaybackIntent,
     ) -> impl Future<Output = Result<(), GatewayError>> + Send {
         ready(self.record(GatewayCall::Intent(intent)))
+    }
+
+    fn add_media(&self, item: MediaItem) -> impl Future<Output = Result<(), GatewayError>> + Send {
+        ready(self.record(GatewayCall::AddMedia(item)))
     }
 
     fn select_media(

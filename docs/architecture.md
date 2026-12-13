@@ -38,10 +38,15 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–020 are done: the full server side, the client's pure sync
+Plans 001–025 are done: the full server side, the client's pure sync
 logic, the client `app` layer, the client WebSocket, mpv, and fingerprint
 adapters, a command-line client, a server passphrase, chat, reconnecting,
-and a first window. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+a first window, the window's server settings
+(plan 021), its restyle per `docs/ui-styleguide.md` (plans 022–024:
+theme and widgets, the setup screen, and the room screen with emoji
+and markdown in chat), and rooms that start without media on the wire
+and server (plan 025). Next, in order (each a `/write-plan` ->
+`/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
@@ -82,10 +87,13 @@ and a first window. Next, in order (each a `/write-plan` -> `/implement-plan` ro
    see Decisions). In order:
    - The window asks for the server URL and passphrase and remembers them
      **[done] (plan 021)**: `settings.json` in `dirs::config_dir()/cowatcher`.
-   - The wire and server: `create_room` without media, an `add_media`
-     message, and the `AddMedia` use case (host only). No version bump,
-     since the server is not deployed yet.
-   - The client: a session without a player. The host shares a file, each
+   - The wire and server **[done] (plan 025)**: `create_room` carries only
+     a name; `add_media` (host only) is answered with `accepted` and
+     broadcast as `media_added`; the server's `AddMedia` use case. No
+     version bump, since the server is not deployed yet. Until the next
+     bullet, `ClientSession::create` opens the host's file first, then
+     sends `create_room`, `add_media`, and `select_media`.
+   - The client **[next]**: a session without a player. The host shares a file, each
      member picks their own copy, mpv opens for the shared item and can be
      closed (which pauses the room) and reopened, and "Stop sharing"
      clears the active item.
@@ -95,7 +103,7 @@ and a first window. Next, in order (each a `/write-plan` -> `/implement-plan` ro
 | Side | Area | Use cases |
 |---|---|---|
 | Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called by `leave_room`), `JoinRoom` [done], `DisconnectMember` [done], `RejoinRoom` [done], `ExpireMember` [done] |
-| Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done; roadmap item 8) |
+| Server | Media | `SelectMedia` [done], `AddMedia` [done] (host only; plan 025) |
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [done] (any member; broadcast to every member, the sender included) |
 | Server | Timing | `ServerTime` [done] (answer a time-sync ping with the server clock) |
@@ -160,8 +168,8 @@ Disconnected { since }`; never empty, at most `MAX_MEMBERS` = 16), available med
 added (unique fingerprints, at most `MAX_MEDIA_ITEMS` = 100), `active:
 Option<ActiveMedia>` (`{ fingerprint, playback: PlaybackState }`, always one of
 the room's items), a `ChatHistory`, and a `Revision`.
-- `create(code, host, token, link, media)`: the host is the only member;
-  nothing active.
+- `create(code, host, token, link)`: the host is the only member,
+  with no media and nothing active.
 - `admit(member, token, link)`, `remove_member` (returns `Departure::Left | HostPassed { to } |
   LastMember`; host passes to the longest-present member; for the last member
   the room is left unchanged and the caller closes it).
@@ -238,7 +246,8 @@ capped at `CHAT_HISTORY_CAPACITY`. It also keeps presence:
 order; each must be a member), `disconnected()` and `is_connected(id)`.
 `RoomUpdate::MemberDisconnected` and `MemberReconnected` change it (each
 needs a member and bumps the revision), and `MemberLeft` clears the
-leaver.
+leaver. `MediaAdded` appends an item; one already listed is
+`DuplicateMedia`.
 
 ## Sync semantics
 
@@ -289,7 +298,8 @@ Server (`app::server::ports`):
   `app`; the WebSocket adapter's `Broadcaster` uses a bounded
   `mpsc::Sender<ServerMessage>`. `RoomEvent` is `MemberJoined { member,
   revision } | MemberLeft { member, host, revision } | MemberDisconnected { member,
-  revision } | MemberReconnected { member, revision } | PlaybackChanged {
+  revision } | MemberReconnected { member, revision } | MediaAdded { item,
+  revision } | PlaybackChanged {
   active, revision } | ChatPosted { message }` (chat carries no revision).
 - `ServerClock` [done]: sync `now() -> ServerInstant`, read inside `update`
   closures. Fake: `app::testing::ManualClock`; production: `MonotonicClock`
@@ -301,8 +311,8 @@ in-memory store live in `app::testing` (`InMemoryRooms`, `SequentialIds`).
 Client (`app::client::ports`) [done], with the same async/forwarding style:
 - `LocalClock`: sync `now() -> LocalInstant`, monotonic. Fake:
   `app::testing::ManualLocalClock`.
-- `SessionGateway`: `create_room`/`join_room` await the reply and return
-  `RoomViewParts`. `send_intent`, `select_media`, `send_chat(text)`, and
+- `SessionGateway`: `create_room(name)`/`join_room` await the reply and return
+  `RoomViewParts`. `send_intent`, `add_media(item)`, `select_media`, `send_chat(text)`, and
   `ping(sent)` return once queued; their replies arrive later as
   `ServerEvent`s (`Update`, `Accepted { revision }`, `Rejected(Rejection)`,
   `Pong { sent, server }`, `Chat(ChatMessage)`, `ConnectionLost`,
@@ -333,8 +343,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | Crate | Side | Status |
 |---|---|---|
 | `domain` | both | [done] (rooms, members, media, chat, playback, clock offset, client drift, echo, and room view) |
-| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `DisconnectMember`, `RejoinRoom`, `ExpireMember`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
-| `protocol` | both | [done] v1: hello, create and join room, membership events, media selection, playback intents, and chat |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `DisconnectMember`, `RejoinRoom`, `ExpireMember`, `AddMedia`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
+| `protocol` | both | [done] v1: hello, create and join room, membership events, media (add and select), playback intents, and chat |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback; reconnecting (`leave_room`, rejoin, presence, the expiry timer, an idle timeout) is wired, with `Timing` for tests |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room`; reconnects and rejoins on transport loss (`Timing`, `connect_with`) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
@@ -354,8 +364,10 @@ in-process cache). A persistent store would be its own adapter.
 `"type"`.
 - **Client to server:** `hello { protocol_version, passphrase | null }`
   (`passphrase` may also be absent), `create_room {
-  request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`,
+  request_id, display_name }`,
   `join_room { request_id, code, display_name }`, and, once in a room,
+  `add_media { request_id, item: { fingerprint, title, duration_ms } }`
+  (host only),
   `select_media { request_id, fingerprint | null }` (host only),
   `time_ping { request_id, client_sent_ms }` (any time after `hello`),
   `play { request_id }`, `pause { request_id }`, `seek { request_id,
@@ -369,14 +381,16 @@ in-process cache). A persistent store would be its own adapter.
   member_id, room, reconnect_token }` (it also answers a successful
   `rejoin_room`, with the same member id and token), `left { request_id }`
   (the reply to `leave_room`), `time_pong { request_id, client_sent_ms, server_ms }`,
-  `accepted { request_id, revision }` (for media
-  selection, intents including no-ops, and chat, whose revision is the
+  `accepted { request_id, revision }` (for adding and
+  selecting media, intents including no-ops, and chat, whose revision is the
   room's unchanged current one), and `error { request_id, code,
   message }`.
 - **Broadcasts** (no `request_id`): `member_joined { revision, member }` and
   `member_left { revision, member_id, host }`, sent to every other member.
   A member receives exactly the events after the snapshot it was sent, never
-  its own join or leave. `playback_changed { revision, active }` goes to
+  its own join or leave. `media_added { revision, item }` likewise
+  goes to every member, the requester included, after its `accepted`.
+  `playback_changed { revision, active }` goes to
   every member, including the requester, after its `accepted`; a no-op
   sends none. `chat_posted { message: { seq, author, author_name, text,
   sent_at_server_ms } }` likewise goes to every member, the sender
@@ -390,7 +404,9 @@ in-process cache). A persistent store would be its own adapter.
   `no_active_media`, `cannot_rejoin` (the seat is gone or the token is
   wrong), `internal`. A join code that doesn't parse, an unknown
   fingerprint, a seek past the end, play at the end, and blank or too-long
-  chat text are `invalid_request`.
+  chat text are `invalid_request`, and so are an item that doesn't parse
+  (zero duration included), a fingerprint already in the room, and more
+  than 100 items.
 
 Per connection, the server waits for `hello`, then is ready, then in a room.
 - The wrong version gets `unsupported_version` and the connection is closed.
@@ -586,8 +602,7 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   constant, tested at, one below, and one above.
 - **The client view relies on contiguous revisions** (plan 005): every
   revision bump a client can observe must be broadcast as exactly one event.
-  When `add_media` goes on the wire it must publish an event, or every
-  client sees a `Gap`.
+  `add_media` publishes `media_added` for this reason (plan 025).
 - **The client is mpv in its own window plus an `egui`/`eframe` window**
   (user decision). mpv is portable on Windows (no installer, so it ships in
   the zip), plays nearly everything, and reports pause, seek, and position
@@ -706,8 +721,8 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   plan 007). `ActiveMediaDto` carries only a fingerprint, but
   `PlaybackState` needs the item's duration, so the connection keeps the
   snapshot's `MediaItem`s and looks the active item up there. No protocol
-  change. A fingerprint not in the list is a protocol violation. Revisit
-  when `add_media` goes on the wire: the adapter must then extend its list.
+  change. A fingerprint not in the list is a protocol violation. Since
+  plan 025 it appends the item of each `media_added`.
 - **Connecting is not part of `SessionGateway`** (plan 007).
   `WsGateway::connect(url)` does the TCP/TLS/WebSocket handshake and
   `hello`/`welcome` within `CONNECT_TIMEOUT` (10 s) and returns the gateway
@@ -938,6 +953,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   - **"Stop sharing"** (host only) clears the active item
     (`select_media(None)`). Everyone's player closes and everyone goes
     back to chat.
+  - Plan 025 did the wire and server: `create_room` and `Room::create`
+    take no media. `ClientSession::create` sends `create_room`,
+    `add_media`, and `select_media` in a row until the client step.
 
 - **Emoji in chat: `:` shortcodes and a picker grid** (user decisions,
   2026-12-13).

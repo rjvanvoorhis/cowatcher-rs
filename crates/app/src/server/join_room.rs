@@ -68,7 +68,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     /// let ids = Arc::new(SequentialIds::new());
     /// let events = RecordingEvents::new();
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, LinkId(1), ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")? }, LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// let bo = DisplayName::parse("Bo")?;
@@ -177,7 +177,6 @@ mod tests {
             .execute(
                 CreateRoomRequest {
                     host_name: DisplayName::parse("Ana").unwrap(),
-                    media: vec![],
                 },
                 LinkId(1),
                 (),

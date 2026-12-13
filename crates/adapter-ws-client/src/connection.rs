@@ -80,6 +80,27 @@ impl Wire {
         mapping::client_message(id, outgoing)
     }
 
+    /// Remembers the added item (so a later `playback_changed` can name it)
+    /// and reports it; a duplicate still reaches the view, which rejects it.
+    fn media_added(
+        &mut self,
+        revision: u64,
+        item: &protocol::MediaItemDto,
+    ) -> Result<ServerEvent, Violation> {
+        let item = mapping::media_item(item)?;
+        if !self
+            .media
+            .iter()
+            .any(|m| m.fingerprint() == item.fingerprint())
+        {
+            self.media.push(item.clone());
+        }
+        Ok(ServerEvent::Update(RoomUpdate::MediaAdded {
+            item,
+            revision: Revision(revision),
+        }))
+    }
+
     fn inbound(&mut self, text: &str) -> Result<Option<ServerEvent>, Violation> {
         let message: ServerMessage = serde_json::from_str(text)?;
         let event = match message {
@@ -165,6 +186,7 @@ impl Wire {
                 member: MemberId(member_id),
                 revision: Revision(revision),
             }),
+            ServerMessage::MediaAdded { revision, item } => self.media_added(revision, &item)?,
             // Only answers our own `leave_room`, sent while the connection closes.
             ServerMessage::Left { .. } => return Ok(None),
             ServerMessage::ChatPosted { message } => {

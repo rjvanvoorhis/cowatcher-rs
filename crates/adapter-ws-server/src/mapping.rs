@@ -51,6 +51,10 @@ pub fn event_message(event: &RoomEvent) -> ServerMessage {
             member_id: member.0,
             host: host.0,
         },
+        RoomEvent::MediaAdded { item, revision } => ServerMessage::MediaAdded {
+            revision: revision.0,
+            item: media_to_dto(item),
+        },
         RoomEvent::PlaybackChanged { active, revision } => ServerMessage::PlaybackChanged {
             revision: revision.0,
             active: active.as_ref().map(active_to_dto),

@@ -6,7 +6,6 @@ use crate::media::{MediaFingerprint, MediaItem};
 use crate::member::Member;
 use crate::playback::{Phase, PlaybackError, PlaybackIntent, PlaybackState};
 use crate::time::{Millis, ServerInstant};
-use std::collections::HashSet;
 use std::fmt;
 use thiserror::Error;
 
@@ -193,7 +192,8 @@ pub struct Room {
 }
 
 impl Room {
-    /// Creates a room with `host` as its only member and host.
+    /// Creates a room with `host` as its only member and host, and no
+    /// media.
     ///
     /// # Examples
     ///
@@ -203,56 +203,17 @@ impl Room {
     /// use domain::room::{Revision, Room};
     ///
     /// let host = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let room = Room::create(RoomCode::parse("K7Q2XM")?, host, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let room = Room::create(RoomCode::parse("K7Q2XM")?, host, ReconnectToken::parse("t1")?, LinkId(1));
     /// assert_eq!(room.host(), MemberId(1));
     /// assert_eq!(room.members().len(), 1);
     /// assert_eq!(room.revision(), Revision(0));
     /// assert!(room.active().is_none());
+    /// assert!(room.media().is_empty());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`RoomError::TooManyMedia`] if more than [`MAX_MEDIA_ITEMS`], then
-    /// [`RoomError::DuplicateMedia`] for the first repeated fingerprint:
-    ///
-    /// ```
-    /// use domain::ids::{LinkId, MemberId, ReconnectToken, RoomCode};
-    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
-    /// use domain::member::{DisplayName, Member};
-    /// use domain::room::{Room, RoomError};
-    /// use domain::time::Millis;
-    ///
-    /// let host = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let code = RoomCode::parse("K7Q2XM")?;
-    /// let item = MediaItem::new(MediaFingerprint::parse("a")?, MediaTitle::parse("A")?, Millis(1))?;
-    ///
-    /// let dup = Room::create(code.clone(), host.clone(), ReconnectToken::parse("t1")?, LinkId(1), vec![item.clone(), item.clone()]);
-    /// assert_eq!(dup, Err(RoomError::DuplicateMedia(item.fingerprint().clone())));
-    ///
-    /// let many = vec![item; 101];
-    /// assert_eq!(Room::create(code, host, ReconnectToken::parse("t1")?, LinkId(1), many), Err(RoomError::TooManyMedia { max: 100 }));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn create(
-        code: RoomCode,
-        host: Member,
-        token: ReconnectToken,
-        link: LinkId,
-        media: Vec<MediaItem>,
-    ) -> Result<Room, RoomError> {
-        if media.len() > MAX_MEDIA_ITEMS {
-            return Err(RoomError::TooManyMedia {
-                max: MAX_MEDIA_ITEMS,
-            });
-        }
-        let mut seen = HashSet::new();
-        for item in &media {
-            if !seen.insert(item.fingerprint()) {
-                return Err(RoomError::DuplicateMedia(item.fingerprint().clone()));
-            }
-        }
-        Ok(Room {
+    #[must_use]
+    pub fn create(code: RoomCode, host: Member, token: ReconnectToken, link: LinkId) -> Room {
+        Room {
             code,
             host: host.id,
             seats: vec![Seat {
@@ -260,11 +221,11 @@ impl Room {
                 token,
                 link: Link::Connected(link),
             }],
-            media,
+            media: Vec::new(),
             active: None,
             chat: ChatHistory::new(CHAT_HISTORY_CAPACITY),
             revision: Revision(0),
-        })
+        }
     }
 
     fn bump(&mut self) {
@@ -292,7 +253,7 @@ impl Room {
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let bo = Member { id: MemberId(2), name: DisplayName::parse("Bo")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// room.admit(bo, ReconnectToken::parse("t2")?, LinkId(2))?;
     /// assert_eq!(room.members().len(), 2);
     /// assert_eq!(room.revision(), Revision(1));
@@ -310,7 +271,7 @@ impl Room {
     /// use domain::room::{Revision, Room, RoomError};
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana.clone(), ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana.clone(), ReconnectToken::parse("t1")?, LinkId(1));
     /// assert_eq!(room.admit(ana, ReconnectToken::parse("t2")?, LinkId(2)), Err(RoomError::AlreadyMember(MemberId(1))));
     /// assert_eq!(room.revision(), Revision(0));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -349,7 +310,7 @@ impl Room {
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let bo = Member { id: MemberId(2), name: DisplayName::parse("Bo")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// room.admit(bo, ReconnectToken::parse("t2")?, LinkId(2))?;
     /// assert_eq!(room.remove_member(MemberId(1))?, Departure::HostPassed { to: MemberId(2) });
     /// assert_eq!(room.host(), MemberId(2));
@@ -368,7 +329,7 @@ impl Room {
     /// use domain::room::{Revision, Room, RoomError};
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// assert_eq!(room.remove_member(MemberId(9)), Err(RoomError::NotAMember(MemberId(9))));
     /// assert_eq!(room.revision(), Revision(0));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -406,7 +367,7 @@ impl Room {
     /// use domain::time::Millis;
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// let item = MediaItem::new(MediaFingerprint::parse("a")?, MediaTitle::parse("A")?, Millis(10))?;
     /// room.add_media(MemberId(1), item)?;
     /// assert_eq!(room.media().len(), 1);
@@ -429,7 +390,7 @@ impl Room {
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let bo = Member { id: MemberId(2), name: DisplayName::parse("Bo")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// room.admit(bo, ReconnectToken::parse("t2")?, LinkId(2))?;
     /// let item = MediaItem::new(MediaFingerprint::parse("a")?, MediaTitle::parse("A")?, Millis(10))?;
     /// let before = room.clone();
@@ -482,21 +443,22 @@ impl Room {
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("A")?, Millis(10))?;
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![item])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
+    /// room.add_media(MemberId(1), item)?;
     ///
     /// room.select_media(MemberId(1), Some(&fp))?;
     /// let active = room.active().expect("selected");
     /// assert_eq!(active.playback().phase(), Phase::Paused { at: Millis(0) });
-    /// assert_eq!(room.revision(), Revision(1));
+    /// assert_eq!(room.revision(), Revision(2));
     ///
     /// room.select_media(MemberId(1), Some(&fp))?; // already active: no change
-    /// assert_eq!(room.revision(), Revision(1));
+    /// assert_eq!(room.revision(), Revision(2));
     ///
     /// room.select_media(MemberId(1), None)?;
     /// assert!(room.active().is_none());
-    /// assert_eq!(room.revision(), Revision(2));
+    /// assert_eq!(room.revision(), Revision(3));
     /// room.select_media(MemberId(1), None)?; // already none: no change
-    /// assert_eq!(room.revision(), Revision(2));
+    /// assert_eq!(room.revision(), Revision(3));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
@@ -513,7 +475,7 @@ impl Room {
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let bo = Member { id: MemberId(2), name: DisplayName::parse("Bo")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// room.admit(bo, ReconnectToken::parse("t2")?, LinkId(2))?;
     /// let fp = MediaFingerprint::parse("nope")?;
     /// assert_eq!(room.select_media(MemberId(9), None), Err(RoomError::NotAMember(MemberId(9))));
@@ -575,9 +537,10 @@ impl Room {
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("T")?, Millis(90_000))?;
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![item])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
+    /// room.add_media(MemberId(1), item)?;
     /// room.select_media(MemberId(1), Some(&fp))?;
-    /// assert_eq!(room.revision(), Revision(1));
+    /// assert_eq!(room.revision(), Revision(2));
     ///
     /// room.apply(MemberId(1), PlaybackIntent::Play, ServerInstant(1_000))?;
     /// let active = room.active().expect("selected");
@@ -585,7 +548,7 @@ impl Room {
     ///     active.playback().phase(),
     ///     Phase::Playing { from: Millis(0), since: ServerInstant(1_000) },
     /// );
-    /// assert_eq!(room.revision(), Revision(2));
+    /// assert_eq!(room.revision(), Revision(3));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
@@ -605,7 +568,8 @@ impl Room {
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("T")?, Millis(90_000))?;
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![item])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
+    /// room.add_media(MemberId(1), item)?;
     /// let now = ServerInstant(1_000);
     ///
     /// let before = room.clone();
@@ -667,7 +631,7 @@ impl Room {
     /// use domain::time::ServerInstant;
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// let message = room.post_chat(MemberId(1), ChatText::parse("hi")?, ServerInstant(5))?;
     /// assert_eq!(message.seq, ChatSeq(1));
     /// assert_eq!(room.chat().len(), 1);
@@ -687,7 +651,7 @@ impl Room {
     /// use domain::time::ServerInstant;
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// let result = room.post_chat(MemberId(9), ChatText::parse("hi")?, ServerInstant(5));
     /// assert_eq!(result, Err(RoomError::NotAMember(MemberId(9))));
     /// assert!(room.chat().is_empty());
@@ -749,7 +713,7 @@ impl Room {
     /// use domain::time::ServerInstant;
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// assert_eq!(room.presence(MemberId(1)), Some(Presence::Connected));
     /// assert_eq!(room.presence(MemberId(9)), None);
     /// room.disconnect(MemberId(1), LinkId(1), ServerInstant(5))?;
@@ -787,7 +751,8 @@ impl Room {
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("T")?, Millis(90_000))?;
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![item])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
+    /// room.add_media(MemberId(1), item)?;
     /// room.select_media(MemberId(1), Some(&fp))?;
     /// room.apply(MemberId(1), PlaybackIntent::Play, ServerInstant(10_000))?;
     /// let before = room.revision();
@@ -821,7 +786,7 @@ impl Room {
     /// use domain::time::ServerInstant;
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// assert_eq!(
     ///     room.disconnect(MemberId(9), LinkId(1), ServerInstant(5)),
     ///     Err(RoomError::NotAMember(MemberId(9))),
@@ -867,7 +832,7 @@ impl Room {
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let token = ReconnectToken::parse("t1")?;
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, token.clone(), LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, token.clone(), LinkId(1));
     /// room.disconnect(MemberId(1), LinkId(1), ServerInstant(5))?;
     /// assert_eq!(
     ///     room.rejoin(MemberId(1), &token, LinkId(2))?,
@@ -892,7 +857,7 @@ impl Room {
     /// use domain::room::{Revision, Room, RoomError};
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// let wrong = ReconnectToken::parse("nope")?;
     /// assert_eq!(
     ///     room.rejoin(MemberId(9), &wrong, LinkId(2)),
@@ -941,7 +906,7 @@ impl Room {
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let bo = Member { id: MemberId(2), name: DisplayName::parse("Bo")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// room.admit(bo, ReconnectToken::parse("t2")?, LinkId(2))?;
     /// room.disconnect(MemberId(2), LinkId(2), ServerInstant(10_000))?;
     /// assert_eq!(room.expire(MemberId(2), ServerInstant(129_999))?, Expiry::NotDue);
@@ -964,7 +929,7 @@ impl Room {
     /// use domain::time::ServerInstant;
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
-    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1), vec![])?;
+    /// let mut room = Room::create(RoomCode::parse("K7Q2XM")?, ana, ReconnectToken::parse("t1")?, LinkId(1));
     /// assert_eq!(
     ///     room.expire(MemberId(9), ServerInstant(0)),
     ///     Err(RoomError::NotAMember(MemberId(9))),
@@ -1045,14 +1010,9 @@ mod tests {
     }
 
     fn room() -> Room {
-        Room::create(
-            code(),
-            member(1, "Ana"),
-            token("t1"),
-            LinkId(1),
-            vec![item("a")],
-        )
-        .unwrap()
+        let mut room = Room::create(code(), member(1, "Ana"), token("t1"), LinkId(1));
+        room.add_media(MemberId(1), item("a")).unwrap();
+        room
     }
 
     #[test]
@@ -1115,20 +1075,8 @@ mod tests {
     }
 
     #[test]
-    fn media_boundary() {
-        let hundred: Vec<_> = (0..100).map(|i| item(&format!("f{i}"))).collect();
-        assert!(Room::create(code(), member(1, "Ana"), token("t1"), LinkId(1), hundred).is_ok());
-        let over: Vec<_> = (0..101).map(|i| item(&format!("f{i}"))).collect();
-        assert_eq!(
-            Room::create(code(), member(1, "Ana"), token("t1"), LinkId(1), over),
-            Err(RoomError::TooManyMedia { max: 100 })
-        );
-    }
-
-    #[test]
     fn add_media_limit() {
-        let mut room =
-            Room::create(code(), member(1, "Ana"), token("t1"), LinkId(1), vec![]).unwrap();
+        let mut room = Room::create(code(), member(1, "Ana"), token("t1"), LinkId(1));
         for i in 0..100 {
             room.add_media(MemberId(1), item(&format!("f{i}"))).unwrap();
         }
@@ -1177,32 +1125,32 @@ mod tests {
         let expect = |room: &Room, want: u64, what: &str| {
             assert_eq!(room.revision(), Revision(want), "{what}");
         };
-        expect(&room, 0, "create");
+        expect(&room, 1, "create, then add_media");
         room.admit(member(2, "B"), token("t"), LinkId(2)).unwrap();
-        expect(&room, 1, "admit");
+        expect(&room, 2, "admit");
         assert!(room.admit(member(2, "B"), token("t"), LinkId(2)).is_err());
-        expect(&room, 1, "admit error");
+        expect(&room, 2, "admit error");
         room.add_media(MemberId(1), item("b")).unwrap();
-        expect(&room, 2, "add_media");
+        expect(&room, 3, "add_media");
         assert!(room.add_media(MemberId(2), item("c")).is_err());
-        expect(&room, 2, "add_media error");
+        expect(&room, 3, "add_media error");
         room.select_media(MemberId(1), Some(&fp)).unwrap();
-        expect(&room, 3, "select changes");
+        expect(&room, 4, "select changes");
         room.select_media(MemberId(1), Some(&fp)).unwrap();
-        expect(&room, 3, "select same");
+        expect(&room, 4, "select same");
         assert!(room.select_media(MemberId(2), None).is_err());
-        expect(&room, 3, "select error");
+        expect(&room, 4, "select error");
         room.select_media(MemberId(1), None).unwrap();
-        expect(&room, 4, "clear");
+        expect(&room, 5, "clear");
         room.select_media(MemberId(1), None).unwrap();
-        expect(&room, 4, "clear again");
+        expect(&room, 5, "clear again");
         room.post_chat(
             MemberId(2),
             ChatText::parse("hi").unwrap(),
             ServerInstant(1),
         )
         .unwrap();
-        expect(&room, 4, "chat");
+        expect(&room, 5, "chat");
         assert!(
             room.post_chat(
                 MemberId(9),
@@ -1211,13 +1159,13 @@ mod tests {
             )
             .is_err()
         );
-        expect(&room, 4, "chat error");
+        expect(&room, 5, "chat error");
         assert_eq!(room.remove_member(MemberId(2)), Ok(Departure::Left));
-        expect(&room, 5, "remove");
+        expect(&room, 6, "remove");
         assert!(room.remove_member(MemberId(9)).is_err());
-        expect(&room, 5, "remove error");
+        expect(&room, 6, "remove error");
         assert_eq!(room.remove_member(MemberId(1)), Ok(Departure::LastMember));
-        expect(&room, 5, "last member");
+        expect(&room, 6, "last member");
     }
 
     fn two_member_room() -> Room {

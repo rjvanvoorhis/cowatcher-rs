@@ -10,6 +10,7 @@ use adapter_ws_client::{ConnectError, Timing as ClientTiming, WsGateway};
 use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
 use app::client::ports::{MediaPlayer, ServerEvent};
 use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest, Notice};
+use app::server::add_media::AddMedia;
 use app::server::create_room::CreateRoom;
 use app::server::disconnect_member::DisconnectMember;
 use app::server::expire_member::ExpireMember;
@@ -27,7 +28,7 @@ use domain::chat::{ChatMessage, ChatSeq, ChatText};
 use domain::drift::PlayerStatus;
 use domain::echo::PlayerCommand;
 use domain::ids::MemberId;
-use domain::media::{MediaFingerprint, MediaTitle};
+use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::{DisplayName, Member};
 use domain::playback::{PlaybackIntent, PlaybackState};
 use domain::room::{ActiveMedia, Revision};
@@ -57,6 +58,7 @@ async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>
         disconnect_member: DisconnectMember::new(rooms.clone(), clock.clone(), events.clone()),
         rejoin_room: RejoinRoom::new(rooms.clone(), events.clone()),
         expire_member: ExpireMember::new(rooms.clone(), clock.clone(), events.clone()),
+        add_media: AddMedia::new(rooms.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
         send_chat: SendChat::new(rooms.clone(), clock.clone(), events),
@@ -169,21 +171,30 @@ async fn host_creates(addr: SocketAddr) -> Client {
         player,
         clock,
     };
-    let handled = pump(&mut ana, 7).await;
+    let handled = pump(&mut ana, 9).await;
     let accepted = ServerEvent::Accepted {
         revision: Revision(1),
     };
-    let changed = playback_changed(1, film_paused(0));
+    let added = ServerEvent::Update(RoomUpdate::MediaAdded {
+        item: MediaItem::new(film(), MediaTitle::parse("Film").unwrap(), DURATION).unwrap(),
+        revision: Revision(1),
+    });
+    let accepted_select = ServerEvent::Accepted {
+        revision: Revision(2),
+    };
+    let changed = playback_changed(2, film_paused(0));
     let pong = ServerEvent::Pong {
         sent: LocalInstant(1_000),
         server: ServerInstant(50_000),
     };
     assert_eq!(handled.iter().filter(|e| **e == accepted).count(), 1);
+    assert_eq!(handled.iter().filter(|e| **e == added).count(), 1);
+    assert_eq!(handled.iter().filter(|e| **e == accepted_select).count(), 1);
     assert_eq!(handled.iter().filter(|e| **e == changed).count(), 1);
     assert_eq!(handled.iter().filter(|e| **e == pong).count(), 5);
     assert_eq!(ana.session.offset().map(|o| o.offset_ms()), Some(49_000));
     assert_eq!(ana.player.take_commands(), Vec::<PlayerCommand>::new());
-    assert_eq!(ana.session.view().revision(), Revision(1));
+    assert_eq!(ana.session.view().revision(), Revision(2));
     ana
 }
 
@@ -224,7 +235,7 @@ async fn guest_joins_with(
     };
     assert_eq!(pump(&mut bo, 5).await, vec![pong; 5]);
     assert_eq!(bo.session.offset().map(|o| o.offset_ms()), Some(43_000));
-    assert_eq!(bo.session.view().revision(), Revision(2));
+    assert_eq!(bo.session.view().revision(), Revision(3));
     assert_eq!(bo.session.view().me(), MemberId(2));
     assert_eq!(bo.player.take_commands(), Vec::<PlayerCommand>::new());
     let joined = ServerEvent::Update(RoomUpdate::MemberJoined {
@@ -232,7 +243,7 @@ async fn guest_joins_with(
             id: MemberId(2),
             name: name("Bo"),
         },
-        revision: Revision(2),
+        revision: Revision(3),
     });
     assert_eq!(pump(ana, 1).await, vec![joined]);
     bo
@@ -245,9 +256,9 @@ async fn ana_plays(ana: &mut Client, bo: &mut Client) {
         .await
         .unwrap();
     assert_eq!(notice, None);
-    let changed = playback_changed(3, film_playing(0, 50_000));
+    let changed = playback_changed(4, film_playing(0, 50_000));
     let accepted = ServerEvent::Accepted {
-        revision: Revision(3),
+        revision: Revision(4),
     };
     assert_eq!(pump(ana, 2).await, vec![accepted, changed.clone()]);
     assert_eq!(ana.player.take_commands(), vec![PlayerCommand::Resume]);
@@ -277,9 +288,9 @@ async fn bo_pauses(server_clock: &ManualClock, ana: &mut Client, bo: &mut Client
         .await
         .unwrap();
     assert_eq!(notice, None);
-    let changed = playback_changed(4, film_paused(10_000));
+    let changed = playback_changed(5, film_paused(10_000));
     let accepted = ServerEvent::Accepted {
-        revision: Revision(4),
+        revision: Revision(5),
     };
     assert_eq!(pump(bo, 2).await, vec![accepted, changed.clone()]);
     assert_eq!(bo.player.take_commands(), vec![PlayerCommand::Pause]);
@@ -316,7 +327,7 @@ async fn bo_chats(ana: &mut Client, bo: &mut Client) {
     assert_eq!(
         pump(bo, 1).await,
         vec![ServerEvent::Accepted {
-            revision: Revision(4)
+            revision: Revision(5)
         }]
     );
     for client in [&mut *bo, &mut *ana] {
@@ -344,7 +355,7 @@ async fn both_leave(ana: Client, mut bo: Client, rooms: &InMemoryRooms) {
     let left = ServerEvent::Update(RoomUpdate::MemberLeft {
         member: MemberId(1),
         host: MemberId(2),
-        revision: Revision(5),
+        revision: Revision(6),
     });
     assert_eq!(pump(&mut bo, 1).await, vec![left]);
     assert!(bo.session.view().is_host());
@@ -453,7 +464,7 @@ async fn a_dropped_guest_rejoins() {
         dropped,
         ServerEvent::Update(RoomUpdate::MemberDisconnected {
             member: MemberId(2),
-            revision: Revision(4),
+            revision: Revision(5),
         })
     );
     let notice = ana
@@ -467,7 +478,7 @@ async fn a_dropped_guest_rejoins() {
             member: bo_member.clone()
         })
     );
-    let paused = playback_changed(5, film_paused(5_000));
+    let paused = playback_changed(6, film_paused(5_000));
     assert_eq!(pump(&mut ana, 1).await, vec![paused]);
 
     // Bo notices, pauses his player, and rejoins.
@@ -484,7 +495,7 @@ async fn a_dropped_guest_rejoins() {
         .await
         .unwrap();
     assert_eq!(notice, Some(Notice::Rejoined));
-    assert_eq!(bo.session.view().revision(), Revision(6));
+    assert_eq!(bo.session.view().revision(), Revision(7));
     assert_eq!(bo.session.view().active(), Some(&film_paused(5_000)));
     assert!(bo.session.is_online());
     // The pongs of the ping burst; corrections are not asserted (the offline
@@ -497,13 +508,13 @@ async fn a_dropped_guest_rejoins() {
         back,
         ServerEvent::Update(RoomUpdate::MemberReconnected {
             member: MemberId(2),
-            revision: Revision(6),
+            revision: Revision(7),
         })
     );
     let notice = ana.session.handle(ClientInput::Server(back)).await.unwrap();
     assert_eq!(notice, Some(Notice::MemberBack { member: bo_member }));
-    assert_eq!(ana.session.view().revision(), Revision(6));
-    assert_eq!(bo.session.view().revision(), Revision(6));
+    assert_eq!(ana.session.view().revision(), Revision(7));
+    assert_eq!(bo.session.view().revision(), Revision(7));
 
     ana.session.leave().await;
     bo.session.leave().await;

@@ -3,6 +3,7 @@
 use crate::mapping::{media_from_dto, snapshot};
 use crate::passphrase::Passphrase;
 use crate::{EVENT_BUFFER, Handlers, Shared};
+use app::server::add_media::AddMediaError;
 use app::server::create_room::{CreateRoomError, CreateRoomRequest};
 use app::server::join_room::{JoinRoomError, JoinRoomRequest};
 use app::server::ports::{IdGenerator, RepositoryError, RoomRepository, ServerClock};
@@ -64,7 +65,6 @@ enum Decision<'a> {
     Create {
         request_id: u64,
         display_name: &'a str,
-        media: &'a [MediaItemDto],
     },
     /// Run the join-room use case with these fields.
     Join {
@@ -84,6 +84,13 @@ enum Decision<'a> {
         request_id: u64,
         code: RoomCode,
         member: MemberId,
+    },
+    /// Run the add-media use case.
+    Add {
+        request_id: u64,
+        code: RoomCode,
+        member: MemberId,
+        item: &'a MediaItemDto,
     },
     /// Run the select-media use case.
     Select {
@@ -175,6 +182,7 @@ fn decide_awaiting_hello<'a>(
         ),
         ClientMessage::CreateRoom { request_id, .. }
         | ClientMessage::JoinRoom { request_id, .. }
+        | ClientMessage::AddMedia { request_id, .. }
         | ClientMessage::SelectMedia { request_id, .. }
         | ClientMessage::Play { request_id }
         | ClientMessage::Pause { request_id }
@@ -202,7 +210,8 @@ fn decide_ready(message: &ClientMessage) -> Decision<'_> {
             error(None, ErrorCode::InvalidRequest, "hello already received"),
             stay,
         )),
-        ClientMessage::SelectMedia { request_id, .. }
+        ClientMessage::AddMedia { request_id, .. }
+        | ClientMessage::SelectMedia { request_id, .. }
         | ClientMessage::Play { request_id }
         | ClientMessage::Pause { request_id }
         | ClientMessage::Seek { request_id, .. }
@@ -245,11 +254,9 @@ fn decide_ready(message: &ClientMessage) -> Decision<'_> {
         ClientMessage::CreateRoom {
             request_id,
             display_name,
-            media,
         } => Decision::Create {
             request_id: *request_id,
             display_name: display_name.as_str(),
-            media: media.as_slice(),
         },
     }
 }
@@ -290,6 +297,12 @@ fn decide_in_room<'a>(
             code: code.clone(),
             member,
         },
+        ClientMessage::AddMedia { request_id, item } => Decision::Add {
+            request_id: *request_id,
+            code: code.clone(),
+            member,
+            item,
+        },
         ClientMessage::SelectMedia {
             request_id,
             fingerprint,
@@ -321,21 +334,15 @@ fn decide_in_room<'a>(
     }
 }
 
-fn parse_create(display_name: &str, media: &[MediaItemDto]) -> Result<CreateRoomRequest, String> {
+fn parse_create(display_name: &str) -> Result<CreateRoomRequest, String> {
     let host_name = DisplayName::parse(display_name).map_err(|e| e.to_string())?;
-    let media = media
-        .iter()
-        .map(media_from_dto)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(CreateRoomRequest { host_name, media })
+    Ok(CreateRoomRequest { host_name })
 }
 
 async fn create<R, I, C>(
     handlers: &Handlers<R, I, C>,
     request_id: u64,
     display_name: &str,
-    media: &[MediaItemDto],
     link: LinkId,
     tx: mpsc::Sender<ServerMessage>,
 ) -> Step
@@ -344,7 +351,7 @@ where
     I: IdGenerator + Send + Sync,
     C: ServerClock + Send + Sync,
 {
-    let request = match parse_create(display_name, media) {
+    let request = match parse_create(display_name) {
         Ok(request) => request,
         Err(message) => {
             return Step::reply(
@@ -365,10 +372,6 @@ where
                 code: created.room.code().clone(),
                 member: created.host,
             },
-        ),
-        Err(CreateRoomError::Room(e)) => Step::reply(
-            error(Some(request_id), ErrorCode::InvalidRequest, e.to_string()),
-            ConnState::Ready,
         ),
         Err(e @ (CreateRoomError::NoFreeCode { .. } | CreateRoomError::Repository(_))) => {
             tracing::error!("create_room failed: {e}");
@@ -574,9 +577,12 @@ fn playback_reply(request_id: u64, outcome: Result<Revision, RoomOutcomeError>) 
         Err(RoomOutcomeError::Room(e @ RoomError::NoActiveMedia)) => {
             error(Some(request_id), ErrorCode::NoActiveMedia, e.to_string())
         }
-        Err(RoomOutcomeError::Room(e @ (RoomError::UnknownMedia(_) | RoomError::Playback(_)))) => {
-            error(Some(request_id), ErrorCode::InvalidRequest, e.to_string())
-        }
+        Err(RoomOutcomeError::Room(
+            e @ (RoomError::UnknownMedia(_)
+            | RoomError::Playback(_)
+            | RoomError::DuplicateMedia(_)
+            | RoomError::TooManyMedia { .. }),
+        )) => error(Some(request_id), ErrorCode::InvalidRequest, e.to_string()),
         Err(e) => {
             tracing::error!("playback request failed: {e}");
             error(Some(request_id), ErrorCode::Internal, "request failed")
@@ -596,6 +602,15 @@ impl std::fmt::Display for RoomOutcomeError {
         match self {
             RoomOutcomeError::Room(e) => e.fmt(f),
             RoomOutcomeError::Repository(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<AddMediaError> for RoomOutcomeError {
+    fn from(e: AddMediaError) -> Self {
+        match e {
+            AddMediaError::Room(e) => RoomOutcomeError::Room(e),
+            AddMediaError::Repository(e) => RoomOutcomeError::Repository(e),
         }
     }
 }
@@ -625,6 +640,29 @@ impl From<SendChatError> for RoomOutcomeError {
             SendChatError::Repository(e) => RoomOutcomeError::Repository(e),
         }
     }
+}
+
+async fn add<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    request_id: u64,
+    code: &RoomCode,
+    member: MemberId,
+    item: &MediaItemDto,
+) -> ServerMessage
+where
+    R: RoomRepository + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    let item = match media_from_dto(item) {
+        Ok(item) => item,
+        Err(e) => return error(Some(request_id), ErrorCode::InvalidRequest, e.to_string()),
+    };
+    let outcome = handlers
+        .add_media
+        .execute(code, member, item)
+        .await
+        .map_err(RoomOutcomeError::from);
+    playback_reply(request_id, outcome)
 }
 
 async fn select<R, I, C>(
@@ -722,10 +760,9 @@ where
         Decision::Create {
             request_id,
             display_name,
-            media,
         } => {
             let (tx, rx) = mpsc::channel(EVENT_BUFFER);
-            let step = create(handlers, request_id, display_name, media, link, tx).await;
+            let step = create(handlers, request_id, display_name, link, tx).await;
             if matches!(step.next, ConnState::InRoom { .. }) {
                 *events = Some(rx);
             }
@@ -766,6 +803,15 @@ where
                 *events = None;
             }
             step
+        }
+        Decision::Add {
+            request_id,
+            code,
+            member,
+            item,
+        } => {
+            let reply = add(handlers, request_id, &code, member, item).await;
+            Step::reply(reply, state.clone())
         }
         Decision::Select {
             request_id,

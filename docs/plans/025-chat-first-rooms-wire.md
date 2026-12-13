@@ -634,3 +634,31 @@ to its crate (`cargo test -p domain`, then `-p app`, and so on), and run
   `room.revision()` inside `.map` compiles, as in `SelectMedia`.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), one dispatch and no
+  follow-ups. About 179k subagent tokens, 53 tool uses, about 6 minutes.
+- **Verification (Opus):** read the full diff against the plan's steps.
+  Only files in "Files to touch" changed, plus the new `add_media.rs`.
+  There are no new `#[allow]` or `#[expect]` attributes. Domain types stay
+  out of `protocol`, and both adapters map `MediaItemDto` themselves.
+  `AddMedia` publishes inside the `update` closure after `add_media`
+  succeeds, so a refused add publishes nothing. `RoomView::apply` checks
+  for a duplicate before it mutates.
+- **Found in verification and sent back:** nothing.
+- **Deviations (accepted):**
+  - `Wire::inbound` went over clippy's `too_many_lines` limit (113 of
+    100), so the `MediaAdded` arm became a private `Wire::media_added`
+    method. The logic is the plan's, and there is no suppression.
+  - An extra `assert!(room.media().is_empty())` in `Room::create`'s
+    doctest. It is harmless.
+- **Plan errors:** the plan didn't foresee the line-limit problem.
+  Otherwise it ran as written: every revision shift in the plan's lists
+  was correct.
+- **Checks (re-run by the verifier):** `scripts/check.sh` passes (fmt,
+  clippy, test with 478 passed, 0 failed and 1 ignored, deps). These
+  acceptance checks also pass:
+  - the four new `rooms` tests;
+  - `an_added_item_can_become_active`;
+  - `bin-e2e` (3 passed);
+  - both greps (no `media: vec![` in `app::server`, and every
+    `Room::create` call has four arguments).

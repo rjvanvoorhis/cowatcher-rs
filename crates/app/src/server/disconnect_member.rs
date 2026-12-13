@@ -61,7 +61,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync>
     /// let ids = Arc::new(SequentialIds::new());
     /// let events = RecordingEvents::new();
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, LinkId(1), ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")? }, LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// JoinRoom::new(&rooms, ids, &events)
@@ -147,6 +147,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::add_media::AddMedia;
     use crate::server::create_room::{CreateRoom, CreateRoomRequest};
     use crate::server::join_room::{JoinRoom, JoinRoomRequest};
     use crate::server::select_media::SelectMedia;
@@ -172,7 +173,6 @@ mod tests {
             .execute(
                 CreateRoomRequest {
                     host_name: DisplayName::parse("Ana").unwrap(),
-                    media: vec![item],
                 },
                 LinkId(1),
                 (),
@@ -180,6 +180,10 @@ mod tests {
             .await
             .unwrap();
         let code = created.room.code().clone();
+        AddMedia::new(&rooms, &events)
+            .execute(&code, created.host, item)
+            .await
+            .unwrap();
         for (name, link) in [("Bo", 2), ("Cy", 3)] {
             JoinRoom::new(&rooms, ids.clone(), &events)
                 .execute(

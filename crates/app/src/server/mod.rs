@@ -1,5 +1,6 @@
 //! Server-side use cases and the ports they need.
 
+pub mod add_media;
 pub mod create_room;
 pub mod disconnect_member;
 pub mod expire_member;

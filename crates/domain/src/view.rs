@@ -68,6 +68,13 @@ pub enum RoomUpdate {
         /// The revision this produced.
         revision: Revision,
     },
+    /// The host added a media item (appended to the room's list).
+    MediaAdded {
+        /// The new item.
+        item: MediaItem,
+        /// The revision this produced.
+        revision: Revision,
+    },
     /// The active item or its playback state changed.
     PlaybackChanged {
         /// The new active item, or none.
@@ -84,6 +91,7 @@ impl RoomUpdate {
             | RoomUpdate::MemberLeft { revision, .. }
             | RoomUpdate::MemberDisconnected { revision, .. }
             | RoomUpdate::MemberReconnected { revision, .. }
+            | RoomUpdate::MediaAdded { revision, .. }
             | RoomUpdate::PlaybackChanged { revision, .. } => *revision,
         }
     }
@@ -110,6 +118,9 @@ pub enum ViewError {
     /// The media isn't one of the room's items.
     #[error("media {0} is not in the room")]
     UnknownMedia(MediaFingerprint),
+    /// The media item is already in the room.
+    #[error("media {0} is already in the room")]
+    DuplicateMedia(MediaFingerprint),
     /// Revisions were skipped; the caller should resync.
     #[error("expected revision {expected}, got {got}")]
     Gap {
@@ -249,18 +260,59 @@ impl RoomView {
     /// Applies `update` if it is the next revision; [`Applied::Stale`]
     /// (unchanged) if it is not newer. On error the view is unchanged.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::playback::PlaybackState;
+    /// use domain::room::{ActiveMedia, Revision};
+    /// use domain::time::Millis;
+    /// use domain::view::{Applied, RoomUpdate, RoomView, RoomViewParts};
+    ///
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let mut view = RoomView::new(RoomViewParts {
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(1),
+    ///     host: MemberId(1),
+    ///     revision: Revision(0),
+    ///     members: vec![ana],
+    ///     disconnected: vec![],
+    ///     media: vec![],
+    ///     active: None,
+    ///     chat: vec![],
+    /// })?;
+    /// let fp = MediaFingerprint::parse("a")?;
+    /// let duration = Millis(90_000);
+    /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("A")?, duration)?;
+    ///
+    /// let added = RoomUpdate::MediaAdded { item: item.clone(), revision: Revision(1) };
+    /// assert_eq!(view.apply(added), Ok(Applied::Applied));
+    /// assert_eq!(view.media(), std::slice::from_ref(&item));
+    ///
+    /// // The item could only become active once added.
+    /// let active = ActiveMedia::new(fp, PlaybackState::paused(Millis(0), duration)?);
+    /// let changed = RoomUpdate::PlaybackChanged { active: Some(active), revision: Revision(2) };
+    /// assert_eq!(view.apply(changed), Ok(Applied::Applied));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`ViewError::Gap`] if revisions were skipped;
     /// [`ViewError::AlreadyMember`] for a join of a present member;
     /// [`ViewError::NotAMember`] for a departure of an absent member, or a new
     /// host who isn't a remaining member; [`ViewError::UnknownMedia`] for an
-    /// active item that isn't listed:
+    /// active item that isn't listed; [`ViewError::DuplicateMedia`] for an
+    /// item already listed:
     ///
     /// ```
     /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
     /// use domain::member::{DisplayName, Member};
     /// use domain::room::Revision;
+    /// use domain::time::Millis;
     /// use domain::view::{RoomUpdate, RoomView, RoomViewParts, ViewError};
     ///
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
@@ -282,6 +334,15 @@ impl RoomView {
     /// assert_eq!(
     ///     view.apply(skipped),
     ///     Err(ViewError::Gap { expected: Revision(2), got: Revision(3) }),
+    /// );
+    /// assert_eq!(view, before);
+    ///
+    /// let item = MediaItem::new(MediaFingerprint::parse("a")?, MediaTitle::parse("A")?, Millis(1))?;
+    /// view.apply(RoomUpdate::MediaAdded { item: item.clone(), revision: Revision(2) })?;
+    /// let before = view.clone();
+    /// assert_eq!(
+    ///     view.apply(RoomUpdate::MediaAdded { item: item.clone(), revision: Revision(3) }),
+    ///     Err(ViewError::DuplicateMedia(item.fingerprint().clone())),
     /// );
     /// assert_eq!(view, before);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -330,6 +391,16 @@ impl RoomView {
                     return Err(ViewError::NotAMember(member));
                 }
                 self.disconnected.retain(|id| *id != member);
+            }
+            RoomUpdate::MediaAdded { item, .. } => {
+                if self
+                    .media
+                    .iter()
+                    .any(|m| m.fingerprint() == item.fingerprint())
+                {
+                    return Err(ViewError::DuplicateMedia(item.fingerprint().clone()));
+                }
+                self.media.push(item);
             }
             RoomUpdate::PlaybackChanged { active, .. } => {
                 check_active(&self.media, active.as_ref())?;

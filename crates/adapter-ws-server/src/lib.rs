@@ -9,6 +9,7 @@ mod passphrase;
 pub use events::{Broadcaster, EVENT_BUFFER};
 pub use passphrase::{BlankPassphrase, Passphrase};
 
+use app::server::add_media::AddMedia;
 use app::server::create_room::CreateRoom;
 use app::server::disconnect_member::DisconnectMember;
 use app::server::expire_member::ExpireMember;
@@ -63,6 +64,7 @@ pub struct Handlers<R, I, C> {
     pub disconnect_member: DisconnectMember<R, C, Arc<Broadcaster>>,
     pub rejoin_room: RejoinRoom<R, Arc<Broadcaster>>,
     pub expire_member: ExpireMember<R, C, Arc<Broadcaster>>,
+    pub add_media: AddMedia<R, Arc<Broadcaster>>,
     pub select_media: SelectMedia<R, Arc<Broadcaster>>,
     pub submit_intent: SubmitIntent<R, C, Arc<Broadcaster>>,
     pub send_chat: SendChat<R, C, Arc<Broadcaster>>,
