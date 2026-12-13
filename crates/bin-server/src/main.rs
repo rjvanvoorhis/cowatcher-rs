@@ -4,7 +4,7 @@
 mod clock;
 mod ids;
 
-use adapter_ws_server::{Broadcaster, Handlers, router};
+use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
 use anyhow::Context;
 use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
@@ -25,6 +25,11 @@ struct Args {
     /// Address to listen on.
     #[arg(long, env = "COWATCHER_BIND", default_value = "127.0.0.1:7878")]
     bind: SocketAddr,
+    /// Passphrase clients must send to connect. Prefer the environment
+    /// variable (a flag shows up in `ps`). Unset: anyone who can reach the
+    /// server can use it.
+    #[arg(long, env = "COWATCHER_PASSPHRASE", hide_env_values = true)]
+    passphrase: Option<String>,
 }
 
 #[tokio::main]
@@ -35,6 +40,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
+    let passphrase = args
+        .passphrase
+        .map(Passphrase::new)
+        .transpose()
+        .context("invalid COWATCHER_PASSPHRASE / --passphrase")?;
+    if passphrase.is_none() {
+        tracing::warn!(
+            "no passphrase set (COWATCHER_PASSPHRASE): anyone who can reach this server can use it"
+        );
+    }
 
     // Rooms are ephemeral: the in-memory store is the production store.
     let rooms = Arc::new(InMemoryRooms::new());
@@ -55,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", args.bind))?;
     tracing::info!("listening on ws://{}/ws", listener.local_addr()?);
-    axum::serve(listener, router(handlers))
+    axum::serve(listener, router(handlers, passphrase))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

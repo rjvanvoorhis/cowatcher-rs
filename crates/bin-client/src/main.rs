@@ -24,17 +24,30 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
+/// `--server`'s default: `COWATCHER_SERVER` at build time, else localhost.
+const DEFAULT_SERVER: &str = match option_env!("COWATCHER_SERVER") {
+    Some(url) => url,
+    None => "ws://127.0.0.1:7878/ws",
+};
+/// `--passphrase`'s default: `COWATCHER_PASSPHRASE` at build time, if set.
+const DEFAULT_PASSPHRASE: Option<&str> = option_env!("COWATCHER_PASSPHRASE");
+
 /// Watch a video together: without --join, creates a room and prints its code.
 #[derive(Parser, Debug)]
 #[command(name = "cowatcher-client")]
 struct Args {
     /// The server's WebSocket URL.
+    #[arg(long, env = "COWATCHER_SERVER", default_value = DEFAULT_SERVER)]
+    server: String,
+    /// The server's passphrase, if it has one.
     #[arg(
         long,
-        env = "COWATCHER_SERVER",
-        default_value = "ws://127.0.0.1:7878/ws"
+        env = "COWATCHER_PASSPHRASE",
+        default_value = DEFAULT_PASSPHRASE,
+        hide_env_values = true,
+        hide_default_value = true
     )]
-    server: String,
+    passphrase: Option<String>,
     /// Your name in the room.
     #[arg(long, env = "COWATCHER_NAME")]
     name: String,
@@ -101,7 +114,8 @@ async fn main() -> anyhow::Result<()> {
     let mode = mode(&args)?;
     anyhow::ensure!(args.file.is_file(), "{} is not a file", args.file.display());
 
-    let (gateway, mut server_events) = WsGateway::connect(&args.server)
+    let passphrase = args.passphrase.as_deref().filter(|p| !p.is_empty());
+    let (gateway, mut server_events) = WsGateway::connect(&args.server, passphrase)
         .await
         .with_context(|| format!("connecting to {}", args.server))?;
     let config = MpvConfig {
@@ -191,6 +205,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn parse(extra: &[&str]) -> Args {
         let mut argv = vec!["cowatcher-client"];
@@ -262,11 +277,28 @@ mod tests {
     }
 
     #[test]
-    fn server_defaults_to_localhost() {
+    fn server_defaults_to_the_built_in_url() {
         if std::env::var_os("COWATCHER_SERVER").is_some() {
             return;
         }
         let args = parse(&["--name", "Ana", "--file", "f.mkv"]);
-        assert_eq!(args.server, "ws://127.0.0.1:7878/ws");
+        assert_eq!(args.server, DEFAULT_SERVER);
+    }
+
+    #[test]
+    fn passphrase_flag_is_read() {
+        let args = parse(&["--name", "Ana", "--file", "f.mkv", "--passphrase", "x"]);
+        assert_eq!(args.passphrase, Some("x".into()));
+    }
+
+    #[test]
+    fn passphrase_is_hidden_from_help() {
+        let command = Args::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "passphrase")
+            .unwrap();
+        assert!(arg.is_hide_env_values_set());
+        assert!(arg.is_hide_default_value_set());
     }
 }

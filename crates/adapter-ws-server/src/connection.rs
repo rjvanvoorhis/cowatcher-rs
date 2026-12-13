@@ -1,7 +1,8 @@
 //! One WebSocket connection: a small state machine over `protocol` messages.
 
 use crate::mapping::{media_from_dto, snapshot};
-use crate::{EVENT_BUFFER, Handlers};
+use crate::passphrase::Passphrase;
+use crate::{EVENT_BUFFER, Handlers, Shared};
 use app::server::create_room::{CreateRoomError, CreateRoomRequest};
 use app::server::join_room::{JoinRoomError, JoinRoomRequest};
 use app::server::ports::{IdGenerator, RepositoryError, RoomRepository, ServerClock};
@@ -88,27 +89,28 @@ enum Decision<'a> {
 }
 
 /// Decides what to do with a message: reply directly, or run a use case.
-fn decide<'a>(state: &ConnState, message: &'a ClientMessage) -> Decision<'a> {
+fn decide<'a>(
+    state: &ConnState,
+    passphrase: Option<&Passphrase>,
+    message: &'a ClientMessage,
+) -> Decision<'a> {
     match state {
-        ConnState::AwaitingHello => decide_awaiting_hello(message),
+        ConnState::AwaitingHello => decide_awaiting_hello(passphrase, message),
         ConnState::Ready => decide_ready(message),
         ConnState::InRoom { code, member } => decide_in_room(code, *member, message),
     }
 }
 
 /// The decision for a message before `hello`.
-fn decide_awaiting_hello(message: &ClientMessage) -> Decision<'_> {
+fn decide_awaiting_hello<'a>(
+    required: Option<&Passphrase>,
+    message: &'a ClientMessage,
+) -> Decision<'a> {
     let stay = ConnState::AwaitingHello;
     Decision::Reply(match message {
-        ClientMessage::Hello { protocol_version } if *protocol_version == PROTOCOL_VERSION => {
-            Step::reply(
-                ServerMessage::Welcome {
-                    protocol_version: PROTOCOL_VERSION,
-                },
-                ConnState::Ready,
-            )
-        }
-        ClientMessage::Hello { protocol_version } => Step {
+        ClientMessage::Hello {
+            protocol_version, ..
+        } if *protocol_version != PROTOCOL_VERSION => Step {
             reply: error(
                 None,
                 ErrorCode::UnsupportedVersion,
@@ -119,6 +121,26 @@ fn decide_awaiting_hello(message: &ClientMessage) -> Decision<'_> {
             next: stay,
             close: true,
         },
+        ClientMessage::Hello {
+            passphrase: given, ..
+        } if !required.is_none_or(|p| p.admits(given.as_deref())) => {
+            tracing::info!("refused a connection: wrong or missing passphrase");
+            Step {
+                reply: error(
+                    None,
+                    ErrorCode::WrongPassphrase,
+                    "wrong or missing passphrase",
+                ),
+                next: stay,
+                close: true,
+            }
+        }
+        ClientMessage::Hello { .. } => Step::reply(
+            ServerMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            },
+            ConnState::Ready,
+        ),
         ClientMessage::CreateRoom { request_id, .. }
         | ClientMessage::JoinRoom { request_id, .. }
         | ClientMessage::SelectMedia { request_id, .. }
@@ -464,6 +486,7 @@ where
 /// Runs the use case a parsed message calls for and builds the step to take.
 async fn handle_message<R, I, C>(
     handlers: &Handlers<R, I, C>,
+    passphrase: Option<&Passphrase>,
     state: &ConnState,
     events: &mut Option<mpsc::Receiver<ServerMessage>>,
     message: &ClientMessage,
@@ -473,7 +496,7 @@ where
     I: IdGenerator + Send + Sync,
     C: ServerClock + Send + Sync,
 {
-    match decide(state, message) {
+    match decide(state, passphrase, message) {
         Decision::Reply(step) => step,
         Decision::Ping {
             request_id,
@@ -552,7 +575,7 @@ async fn send(socket: &mut WebSocket, message: &ServerMessage) -> bool {
     }
 }
 
-pub async fn run<R, I, C>(mut socket: WebSocket, handlers: Arc<Handlers<R, I, C>>)
+pub async fn run<R, I, C>(mut socket: WebSocket, shared: Arc<Shared<R, I, C>>)
 where
     R: RoomRepository + Send + Sync + 'static,
     I: IdGenerator + Send + Sync + 'static,
@@ -595,7 +618,16 @@ where
                     error(None, ErrorCode::MalformedMessage, e.to_string()),
                     state.clone(),
                 ),
-                Ok(message) => handle_message(&handlers, &state, &mut events, &message).await,
+                Ok(message) => {
+                    handle_message(
+                        &shared.handlers,
+                        shared.passphrase.as_ref(),
+                        &state,
+                        &mut events,
+                        &message,
+                    )
+                    .await
+                }
             },
         };
         state = step.next;
@@ -609,7 +641,7 @@ where
     }
 
     if let ConnState::InRoom { code, member } = state {
-        match handlers.leave_room.execute(&code, member).await {
+        match shared.handlers.leave_room.execute(&code, member).await {
             Ok(Departure::LastMember) => tracing::info!("room {code} closed"),
             Ok(_) => {}
             Err(e) => tracing::warn!("leaving room {code} failed: {e}"),

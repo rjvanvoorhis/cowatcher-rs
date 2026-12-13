@@ -6,7 +6,7 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use adapter_ws_server::{Broadcaster, Handlers, router};
+use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
 use app::server::create_room::CreateRoom;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
@@ -36,6 +36,18 @@ async fn start() -> (SocketAddr, Arc<InMemoryRooms>) {
 }
 
 async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
+    start_with(None).await
+}
+
+const SECRET: &str = "correct horse";
+
+async fn start_protected() -> SocketAddr {
+    start_with(Some(Passphrase::new(SECRET).unwrap())).await.0
+}
+
+async fn start_with(
+    passphrase: Option<Passphrase>,
+) -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(ServerInstant(50_000)));
     let rooms = Arc::new(InMemoryRooms::new());
     let ids = Arc::new(SequentialIds::new());
@@ -48,7 +60,7 @@ async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events),
         server_time: ServerTime::new(clock.clone()),
     };
-    let app = router(handlers);
+    let app = router(handlers, passphrase);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -85,9 +97,24 @@ async fn recv(client: &mut Client) -> ServerMessage {
 }
 
 fn hello() -> ClientMessage {
+    hello_with(None)
+}
+
+fn hello_with(passphrase: Option<&str>) -> ClientMessage {
     ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
+        passphrase: passphrase.map(str::to_owned),
     }
+}
+
+async fn expect_closed(client: &mut Client) {
+    let next = timeout(Duration::from_secs(5), client.next())
+        .await
+        .expect("timed out");
+    assert!(
+        matches!(next, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "{next:?}"
+    );
 }
 
 fn item(fingerprint: &str, duration_ms: u64) -> MediaItemDto {
@@ -184,6 +211,7 @@ async fn unsupported_version_closes() {
         &mut client,
         &ClientMessage::Hello {
             protocol_version: 999,
+            passphrase: None,
         },
     )
     .await;
@@ -192,12 +220,90 @@ async fn unsupported_version_closes() {
         None,
         &ErrorCode::UnsupportedVersion,
     );
-    let next = timeout(Duration::from_secs(5), client.next())
-        .await
-        .expect("timed out");
-    assert!(
-        matches!(next, None | Some(Ok(Message::Close(_)) | Err(_))),
-        "{next:?}"
+    expect_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn the_right_passphrase_is_welcomed() {
+    let addr = start_protected().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &hello_with(Some(SECRET))).await;
+    assert_eq!(
+        recv(&mut client).await,
+        ServerMessage::Welcome {
+            protocol_version: 1
+        }
+    );
+    send(&mut client, &create(1, "Ana", vec![])).await;
+    assert!(matches!(
+        recv(&mut client).await,
+        ServerMessage::RoomCreated { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_wrong_passphrase_closes() {
+    let addr = start_protected().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &hello_with(Some("correct horsE"))).await;
+    expect_error(recv(&mut client).await, None, &ErrorCode::WrongPassphrase);
+    expect_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn a_missing_passphrase_closes() {
+    let addr = start_protected().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &hello_with(None)).await;
+    expect_error(recv(&mut client).await, None, &ErrorCode::WrongPassphrase);
+    expect_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn requests_before_hello_still_need_hello() {
+    let addr = start_protected().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &create(1, "Ana", vec![])).await;
+    expect_error(recv(&mut client).await, Some(1), &ErrorCode::HelloRequired);
+    send(&mut client, &hello_with(Some(SECRET))).await;
+    assert_eq!(
+        recv(&mut client).await,
+        ServerMessage::Welcome {
+            protocol_version: 1
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_version_is_checked_before_the_passphrase() {
+    let addr = start_protected().await;
+    let mut client = connect(addr).await;
+    send(
+        &mut client,
+        &ClientMessage::Hello {
+            protocol_version: 999,
+            passphrase: Some("nope".into()),
+        },
+    )
+    .await;
+    expect_error(
+        recv(&mut client).await,
+        None,
+        &ErrorCode::UnsupportedVersion,
+    );
+    expect_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn an_open_server_ignores_a_passphrase() {
+    let (addr, _rooms) = start().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &hello_with(Some("anything"))).await;
+    assert_eq!(
+        recv(&mut client).await,
+        ServerMessage::Welcome {
+            protocol_version: 1
+        }
     );
 }
 

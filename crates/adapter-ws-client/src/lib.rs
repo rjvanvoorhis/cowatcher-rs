@@ -17,7 +17,7 @@ use domain::time::LocalInstant;
 use domain::view::RoomViewParts;
 use futures_util::{SinkExt, StreamExt};
 use mapping::Outgoing;
-use protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
+use protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -35,6 +35,9 @@ const COMMAND_BUFFER: usize = 32;
 pub enum ConnectError {
     #[error("cannot connect: {0}")]
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    /// The server answered `hello` with `wrong_passphrase`.
+    #[error("the server refused the passphrase")]
+    WrongPassphrase,
     /// An `error` reply to `hello` (e.g. `unsupported_version`); its message.
     #[error("the server refused the connection: {0}")]
     Refused(String),
@@ -55,10 +58,11 @@ pub struct WsGateway {
 type Handshaken =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn handshake(url: &str) -> Result<Handshaken, ConnectError> {
+async fn handshake(url: &str, passphrase: Option<&str>) -> Result<Handshaken, ConnectError> {
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
     let hello = ClientMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
+        passphrase: passphrase.map(str::to_owned),
     };
     let json = serde_json::to_string(&hello)
         .map_err(|e| ConnectError::Protocol(format!("cannot encode hello: {e}")))?;
@@ -69,6 +73,10 @@ async fn handshake(url: &str) -> Result<Handshaken, ConnectError> {
             Some(Ok(Message::Text(text))) => {
                 return match serde_json::from_str::<ServerMessage>(text.as_str()) {
                     Ok(ServerMessage::Welcome { .. }) => Ok(socket),
+                    Ok(ServerMessage::Error {
+                        code: ErrorCode::WrongPassphrase,
+                        ..
+                    }) => Err(ConnectError::WrongPassphrase),
                     Ok(ServerMessage::Error { message, .. }) => Err(ConnectError::Refused(message)),
                     Ok(other) => Err(ConnectError::Protocol(format!("{other:?}"))),
                     Err(e) => Err(ConnectError::Protocol(e.to_string())),
@@ -88,6 +96,8 @@ impl WsGateway {
     /// starts the socket task. Returns the gateway and the server events,
     /// which the composition root merges into the session's input stream.
     ///
+    /// `passphrase` is sent in `hello`; pass `None` for a server without one.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -98,7 +108,7 @@ impl WsGateway {
     /// use domain::ids::RoomCode;
     /// use domain::member::DisplayName;
     ///
-    /// let (gateway, mut events) = WsGateway::connect("ws://127.0.0.1:7878/ws").await?;
+    /// let (gateway, mut events) = WsGateway::connect("ws://127.0.0.1:7878/ws", Some("correct horse")).await?;
     /// let parts = gateway
     ///     .join_room(RoomCode::parse("K7Q2XM")?, DisplayName::parse("Bo")?)
     ///     .await?;
@@ -111,17 +121,19 @@ impl WsGateway {
     /// # Errors
     ///
     /// - [`ConnectError::WebSocket`]: the TCP, TLS, or WebSocket handshake failed.
+    /// - [`ConnectError::WrongPassphrase`]: the server refused the passphrase.
     /// - [`ConnectError::Refused`]: the server answered `hello` with an error.
     /// - [`ConnectError::Protocol`]: the reply to `hello` was not a `welcome`.
     /// - [`ConnectError::Closed`]: the server closed during the handshake.
     /// - [`ConnectError::TimedOut`]: no `welcome` within [`CONNECT_TIMEOUT`].
     pub async fn connect(
         url: &str,
+        passphrase: Option<&str>,
     ) -> Result<(WsGateway, mpsc::Receiver<ServerEvent>), ConnectError> {
         // rustls is built without a default crypto provider; without this the
         // first wss:// connect panics. `Err` only means one is already installed.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let socket = tokio::time::timeout(CONNECT_TIMEOUT, handshake(url))
+        let socket = tokio::time::timeout(CONNECT_TIMEOUT, handshake(url, passphrase))
             .await
             .map_err(|_| ConnectError::TimedOut)??;
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_BUFFER);

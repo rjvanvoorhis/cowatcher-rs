@@ -6,8 +6,8 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use adapter_ws_client::WsGateway;
-use adapter_ws_server::{Broadcaster, Handlers, router};
+use adapter_ws_client::{ConnectError, WsGateway};
+use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
 use app::client::ports::{MediaPlayer, ServerEvent};
 use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest};
 use app::server::create_room::CreateRoom;
@@ -37,6 +37,8 @@ use tokio::time::timeout;
 const WAIT: Duration = Duration::from_secs(5);
 const DURATION: Millis = Millis(5_400_000);
 
+const PASSPHRASE: &str = "correct horse";
+
 async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(ServerInstant(50_000)));
     let rooms = Arc::new(InMemoryRooms::new());
@@ -50,7 +52,7 @@ async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events),
         server_time: ServerTime::new(clock.clone()),
     };
-    let app = router(handlers);
+    let app = router(handlers, Some(Passphrase::new(PASSPHRASE).unwrap()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -125,7 +127,7 @@ fn film_playing(from: u64, since: u64) -> ActiveMedia {
 
 async fn host_creates(addr: SocketAddr) -> Client {
     let (player, clock, url) = parts(addr, LocalInstant(1_000));
-    let (gateway, events) = WsGateway::connect(&url).await.unwrap();
+    let (gateway, events) = WsGateway::connect(&url, Some(PASSPHRASE)).await.unwrap();
     let session = ClientSession::create(
         gateway,
         player.clone(),
@@ -165,7 +167,7 @@ async fn host_creates(addr: SocketAddr) -> Client {
 
 async fn guest_joins(addr: SocketAddr, ana: &mut Client) -> Client {
     let (player, clock, url) = parts(addr, LocalInstant(7_000));
-    let (gateway, events) = WsGateway::connect(&url).await.unwrap();
+    let (gateway, events) = WsGateway::connect(&url, Some(PASSPHRASE)).await.unwrap();
     let session = ClientSession::join(
         gateway,
         player.clone(),
@@ -299,4 +301,20 @@ async fn two_clients_stay_in_step() {
     ana_plays(&mut ana, &mut bo).await;
     bo_pauses(&server_clock, &mut ana, &mut bo).await;
     both_leave(ana, bo, &rooms).await;
+}
+
+#[tokio::test]
+async fn a_wrong_passphrase_is_refused() {
+    let (addr, _rooms, _clock) = start_with_clock().await;
+    let url = format!("ws://{addr}/ws");
+    let wrong = WsGateway::connect(&url, Some("wrong")).await.map(|_| ());
+    assert!(
+        matches!(wrong, Err(ConnectError::WrongPassphrase)),
+        "unexpected: {wrong:?}"
+    );
+    let missing = WsGateway::connect(&url, None).await.map(|_| ());
+    assert!(
+        matches!(missing, Err(ConnectError::WrongPassphrase)),
+        "unexpected: {missing:?}"
+    );
 }

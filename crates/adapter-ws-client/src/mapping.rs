@@ -89,6 +89,7 @@ pub(crate) fn reject_reason(code: &ErrorCode) -> RejectReason {
         ErrorCode::NoActiveMedia => RejectReason::NoActiveMedia,
         ErrorCode::InvalidRequest => RejectReason::Invalid,
         ErrorCode::UnsupportedVersion
+        | ErrorCode::WrongPassphrase
         | ErrorCode::HelloRequired
         | ErrorCode::MalformedMessage
         | ErrorCode::AlreadyInRoom
@@ -198,6 +199,7 @@ mod tests {
     fn reject_reason_table() {
         let table = [
             (ErrorCode::UnsupportedVersion, RejectReason::Internal),
+            (ErrorCode::WrongPassphrase, RejectReason::Internal),
             (ErrorCode::HelloRequired, RejectReason::Internal),
             (ErrorCode::MalformedMessage, RejectReason::Internal),
             (ErrorCode::InvalidRequest, RejectReason::Invalid),

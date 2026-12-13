@@ -16,6 +16,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub enum ClientMessage {
     Hello {
         protocol_version: u32,
+        /// The server's passphrase; `null` or absent when the client has none.
+        #[serde(default)]
+        passphrase: Option<String>,
     },
     CreateRoom {
         request_id: u64,
@@ -100,6 +103,7 @@ pub enum ServerMessage {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     UnsupportedVersion,
+    WrongPassphrase,
     HelloRequired,
     MalformedMessage,
     InvalidRequest,
@@ -184,8 +188,40 @@ mod tests {
         assert_wire(
             &ClientMessage::Hello {
                 protocol_version: 1,
+                passphrase: Some("open sesame".into()),
             },
-            r#"{"type":"hello","protocol_version":1}"#,
+            r#"{"type":"hello","protocol_version":1,"passphrase":"open sesame"}"#,
+        );
+        assert_wire(
+            &ClientMessage::Hello {
+                protocol_version: 1,
+                passphrase: None,
+            },
+            r#"{"type":"hello","protocol_version":1,"passphrase":null}"#,
+        );
+    }
+
+    #[test]
+    fn hello_without_passphrase_parses() {
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(r#"{"type":"hello","protocol_version":1}"#)
+                .unwrap(),
+            ClientMessage::Hello {
+                protocol_version: 1,
+                passphrase: None,
+            }
+        );
+    }
+
+    #[test]
+    fn wrong_passphrase_error() {
+        assert_wire(
+            &ServerMessage::Error {
+                request_id: None,
+                code: ErrorCode::WrongPassphrase,
+                message: "m".into(),
+            },
+            r#"{"type":"error","request_id":null,"code":"wrong_passphrase","message":"m"}"#,
         );
     }
 

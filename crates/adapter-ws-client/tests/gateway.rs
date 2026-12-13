@@ -60,7 +60,8 @@ async fn handshake(listener: TcpListener) -> Server {
     assert_eq!(
         recv(&mut server).await,
         ClientMessage::Hello {
-            protocol_version: 1
+            protocol_version: 1,
+            passphrase: None
         }
     );
     send(
@@ -81,7 +82,7 @@ async fn bind() -> (TcpListener, String) {
 
 async fn connected() -> (WsGateway, mpsc::Receiver<ServerEvent>, Server) {
     let (listener, url) = bind().await;
-    let (client, server) = tokio::join!(WsGateway::connect(&url), handshake(listener));
+    let (client, server) = tokio::join!(WsGateway::connect(&url, None), handshake(listener));
     let (gateway, events) = client.unwrap();
     (gateway, events, server)
 }
@@ -195,9 +196,59 @@ async fn refused_hello_is_a_connect_error() {
         .await;
         server
     };
-    let (result, _server) = tokio::join!(WsGateway::connect(&url), script);
+    let (result, _server) = tokio::join!(WsGateway::connect(&url, None), script);
     match result {
         Err(ConnectError::Refused(m)) => assert_eq!(m, "use v1"),
+        Err(other) => panic!("unexpected error {other:?}"),
+        Ok(_) => panic!("connect should fail"),
+    }
+}
+
+#[tokio::test]
+async fn connect_sends_the_passphrase() {
+    let (listener, url) = bind().await;
+    let script = async {
+        let mut server = accept(listener).await;
+        assert_eq!(
+            recv(&mut server).await,
+            ClientMessage::Hello {
+                protocol_version: 1,
+                passphrase: Some("correct horse".into())
+            }
+        );
+        send(
+            &mut server,
+            &ServerMessage::Welcome {
+                protocol_version: 1,
+            },
+        )
+        .await;
+        server
+    };
+    let (result, _server) = tokio::join!(WsGateway::connect(&url, Some("correct horse")), script);
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn a_wrong_passphrase_is_its_own_connect_error() {
+    let (listener, url) = bind().await;
+    let script = async {
+        let mut server = accept(listener).await;
+        recv(&mut server).await;
+        send(
+            &mut server,
+            &ServerMessage::Error {
+                request_id: None,
+                code: ErrorCode::WrongPassphrase,
+                message: "wrong or missing passphrase".into(),
+            },
+        )
+        .await;
+        server
+    };
+    let (result, _server) = tokio::join!(WsGateway::connect(&url, None), script);
+    match result {
+        Err(ConnectError::WrongPassphrase) => {}
         Err(other) => panic!("unexpected error {other:?}"),
         Ok(_) => panic!("connect should fail"),
     }
@@ -460,7 +511,7 @@ async fn leave_closes_quietly() {
 #[tokio::test]
 #[ignore = "needs network"]
 async fn wss_handshake_reaches_a_public_server() {
-    let result = WsGateway::connect("wss://echo.websocket.org").await;
+    let result = WsGateway::connect("wss://echo.websocket.org", None).await;
     assert!(
         matches!(result, Err(ConnectError::Protocol(_))),
         "unexpected: {:?}",

@@ -5,7 +5,8 @@ Status key: **[done]** implemented, **[next]** planned for the first pass,
 (plan 005), its `app` layer (plan 006: ports, `ClientSession`, fakes), and
 its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
 its mpv player adapter on Linux (plan 008), a command-line client (plan 009),
-and its media fingerprint adapter (plan 010) exist; the
+and its media fingerprint adapter (plan 010) exist, and the server can
+require a passphrase (plan 011); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -24,16 +25,16 @@ User-stated context that drives the client and hosting decisions:
   uncertainty is about half that, which drift thresholds must tolerate.
 - **The partner's setup must be minimal:** a zip with the client and
   `mpv.exe`; unzip, double-click, and enter a name and room code. The server
-  URL (and the passphrase, once it exists) comes preconfigured. An unsigned
+  URL and the passphrase come preconfigured (baked in at build time). An unsigned
   executable's one-time SmartScreen prompt is accepted.
 - **Media:** one user shares the exact file with the other, so copies are
   byte-identical.
 
 ## Roadmap
 
-Plans 001–010 are done: the full server side, the client's pure sync
+Plans 001–011 are done: the full server side, the client's pure sync
 logic, the client `app` layer, the client WebSocket, mpv, and fingerprint
-adapters, and a command-line client. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+adapters, a command-line client, and a server passphrase. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
@@ -50,8 +51,8 @@ adapters, and a command-line client. Next, in order (each a `/write-plan` -> `/i
    `cowatcher-client --name NAME --file PATH [--join CODE]`, to test real
    sync over the NZ link before any GUI. Playback is controlled in the mpv
    window. Two-window sync with a display is still to be checked by hand.
-5. **`adapter-fingerprint`** [done] (plan 010), **a server passphrase (needed before
-   deployment), and chat.**
+5. **`adapter-fingerprint`** [done] (plan 010), **a server passphrase**
+   [done] (plan 011), **and chat.**
 6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
    deployment** to the Proxmox LXC behind Tailscale Funnel.
 
@@ -285,7 +286,8 @@ in-process cache). A persistent store would be its own adapter.
 
 `protocol::PROTOCOL_VERSION` is 1. Messages are JSON text frames tagged by
 `"type"`.
-- **Client to server:** `hello { protocol_version }`, `create_room {
+- **Client to server:** `hello { protocol_version, passphrase | null }`
+  (`passphrase` may also be absent), `create_room {
   request_id, display_name, media: [{ fingerprint, title, duration_ms }] }`,
   `join_room { request_id, code, display_name }`, and, once in a room,
   `select_media { request_id, fingerprint | null }` (host only),
@@ -305,7 +307,7 @@ in-process cache). A persistent store would be its own adapter.
   its own join or leave. `playback_changed { revision, active }` goes to
   every member, including the requester, after its `accepted`; a no-op
   sends none.
-- **Error codes:** `unsupported_version`, `hello_required`,
+- **Error codes:** `unsupported_version`, `wrong_passphrase`, `hello_required`,
   `malformed_message`, `invalid_request`, `already_in_room`,
   `room_not_found`, `room_full`, `not_in_room`, `not_host`,
   `no_active_media`, `internal`. A join code that doesn't parse, an unknown
@@ -314,6 +316,8 @@ in-process cache). A persistent store would be its own adapter.
 
 Per connection, the server waits for `hello`, then is ready, then in a room.
 - The wrong version gets `unsupported_version` and the connection is closed.
+  The version is checked first. Then, if the server has a passphrase, a
+  missing or wrong one gets `wrong_passphrase` and the connection is closed.
 - Anything else before `hello` gets `hello_required`.
 - Bad JSON or a binary frame gets `malformed_message`, and the connection
   stays open.
@@ -614,6 +618,23 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   restructuring `app` for. After the session ends, `main` drains the
   player's event channel (up to 3 s) so the adapter can reap mpv and
   remove its socket before the runtime shuts down.
+- **One server-wide passphrase, checked at `hello`** (plan 011; answers
+  most of Open question 9). `COWATCHER_PASSPHRASE` (or `--passphrase`) on
+  the server. With none set, the server runs open and warns at startup, so
+  local dev keeps working. A blank value is a startup error, not an open
+  server. The check lives in `adapter-ws-server` next to the version check
+  (version first), because admission is a transport concern. `domain` and
+  `app` never see the passphrase: no port, no use case. The comparison is
+  exact (no trimming) and touches every byte when the lengths match. There
+  is no rate limiting; a long passphrase is the defense. The wire change
+  is additive (an optional `hello.passphrase`, error code
+  `wrong_passphrase`), so the protocol stays at v1. On the client,
+  `--passphrase` / `COWATCHER_PASSPHRASE` is read at runtime. Its default,
+  like `--server`'s from `COWATCHER_SERVER`, is baked in at compile time
+  with `option_env!`, so the partner's release build needs no flags. The
+  passphrase can be read from the `.exe`, which is accepted for a zip sent
+  only to the partner, and `--help` hides it. `ConnectError::WrongPassphrase`
+  is its own variant so a future UI can ask again.
 
 ## Open questions
 
@@ -634,9 +655,8 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 7. **Waiting for everyone.** Should play wait until every member has loaded the
    media / buffered (a "ready" barrier), or start immediately?
 8. ~~Chat history~~ Answered: the last 500 messages, in memory.
-9. **Hosting and security.** Partly answered: Proxmox LXC behind Tailscale
-   Funnel, which provides TLS (see Users and deployment). Still open: Funnel
-   is public, and `ts.net` hostnames appear in certificate-transparency logs,
-   so scanners will find the server. Recommendation: one server-wide
-   passphrase (a `COWATCHER_*` setting on the server, preconfigured in the
-   client), checked at `hello`, before the first deployment.
+9. ~~Hosting and security~~ Answered: Proxmox LXC behind Tailscale Funnel,
+   which provides TLS (see Users and deployment). Funnel is public and
+   `ts.net` hostnames appear in certificate-transparency logs, so the server
+   requires one server-wide passphrase at `hello` (see Decisions). Rate
+   limiting is not planned.

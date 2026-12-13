@@ -97,6 +97,12 @@ them):
   signatures and `ConnectError::WrongPassphrase`.
 - `crates/adapter-ws-client/tests/gateway.rs` (client): call-site updates
   and the new tests.
+- `crates/adapter-ws-client/src/mapping.rs` (client): only
+  `| ErrorCode::WrongPassphrase` in `reject_reason`'s `RejectReason::Internal`
+  group (next to `UnsupportedVersion`), and a
+  `(ErrorCode::WrongPassphrase, RejectReason::Internal)` row in
+  `reject_reason_table`. The code only arrives during the handshake, which
+  `handshake()` handles; the match is exhaustive, so it needs the arm anyway.
 - `crates/bin-server/src/main.rs` (server): the `--passphrase` arg, the
   wiring, and the warning.
 - `crates/bin-client/src/main.rs` (client): the build-time defaults, the
@@ -105,9 +111,9 @@ them):
   refusal test.
 
 Must NOT be modified: `domain`, `app`, any `Cargo.toml` other than
-`adapter-ws-server`'s, `crates/adapter-ws-client/src/connection.rs` and
-`mapping.rs` (a `Welcome` or `Error` after the handshake is already
-handled there; don't touch it), `adapter-ws-server/src/mapping.rs` and
+`adapter-ws-server`'s, `crates/adapter-ws-client/src/connection.rs` (a `Welcome` or `Error`
+after the handshake is already handled there; don't touch it), anything in
+`adapter-ws-client/src/mapping.rs` beyond the one arm and table row above, `adapter-ws-server/src/mapping.rs` and
 `events.rs`, `docs/` (the verifier updates architecture.md), and
 `PROTOCOL_VERSION`.
 
@@ -486,3 +492,28 @@ Beyond `scripts/check.sh` passing:
   script future, as the existing refusal test does.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` agent; two round-trips. About 91k
+  tokens in total, 21 tool uses, about 154 s.
+- **Round-trip 1 stopped correctly on a plan error:** the plan said not to
+  touch `adapter-ws-client/src/mapping.rs`, but `reject_reason` matches
+  every `ErrorCode` exhaustively, so the new variant didn't compile. The
+  verifier amended "Files to touch" to allow one arm
+  (`WrongPassphrase` → `RejectReason::Internal`, next to
+  `UnsupportedVersion`) and one `reject_reason_table` row. Lesson for
+  plan authors: grep for exhaustive matches on an enum before adding a
+  variant.
+- **Deviations:** none besides that amendment. `Cargo.lock` gained the
+  `thiserror` line, as adding the dependency implies. No scope creep, no
+  new `#[allow]`/`#[expect]`, and nothing outside "Files to touch" changed.
+- **Verification (re-run by the verifier):** `scripts/check.sh` passed
+  (fmt, clippy, 302 tests passed with 1 ignored, deps). The `domain`/`app`
+  grep is clean. A build with `COWATCHER_PASSPHRASE=baked` shows only
+  `[env: COWATCHER_PASSPHRASE]` in `--help`, without `baked`. After a
+  rebuild with the variable unset, the binary has no `baked`. With no
+  passphrase the server logs the warning, and a blank one exits 1 with
+  "the passphrase must not be blank".
+- **Not run:** a hand test against the real deployment over Funnel.
+- **Docs:** architecture.md records the passphrase decision. Open question
+  9 is answered, and the status line, Roadmap, Users and deployment, and
+  Wire protocol sections are updated.
