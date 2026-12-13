@@ -23,10 +23,12 @@ clap = { version = "4.6", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
+rustls = "0.23"
 domain = { path = "crates/domain" }
 app = { path = "crates/app" }
 protocol = { path = "crates/protocol" }
 adapter-ws-server = { path = "crates/adapter-ws-server" }
+adapter-ws-client = { path = "crates/adapter-ws-client" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

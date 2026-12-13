@@ -1,0 +1,469 @@
+//! The gateway against a scripted server on a real socket.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside #[test] fns; a panic is the failure report"
+)]
+
+use adapter_ws_client::{ConnectError, WsGateway};
+use app::client::ports::{GatewayError, RejectReason, Rejection, ServerEvent, SessionGateway};
+use domain::ids::{MemberId, RoomCode};
+use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+use domain::member::{DisplayName, Member};
+use domain::playback::{PlaybackIntent, PlaybackState};
+use domain::room::{ActiveMedia, Revision};
+use domain::time::{LocalInstant, Millis, ServerInstant};
+use domain::view::{RoomUpdate, RoomViewParts};
+use futures_util::{SinkExt, StreamExt};
+use protocol::{
+    ActiveMediaDto, ClientMessage, ErrorCode, MediaItemDto, MemberDto, PlaybackDto, RoomSnapshot,
+    ServerMessage,
+};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+
+type Server = WebSocketStream<TcpStream>;
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn accept(listener: TcpListener) -> Server {
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    tokio_tungstenite::accept_async(stream).await.unwrap()
+}
+
+async fn recv(server: &mut Server) -> ClientMessage {
+    let frame = timeout(WAIT, server.next())
+        .await
+        .expect("timed out")
+        .expect("stream ended")
+        .expect("read error");
+    match frame {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("unexpected frame {other:?}"),
+    }
+}
+
+async fn send(server: &mut Server, message: &ServerMessage) {
+    send_text(server, &serde_json::to_string(message).unwrap()).await;
+}
+
+async fn send_text(server: &mut Server, text: &str) {
+    server.send(Message::Text(text.into())).await.unwrap();
+}
+
+async fn handshake(listener: TcpListener) -> Server {
+    let mut server = accept(listener).await;
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::Hello {
+            protocol_version: 1
+        }
+    );
+    send(
+        &mut server,
+        &ServerMessage::Welcome {
+            protocol_version: 1,
+        },
+    )
+    .await;
+    server
+}
+
+async fn bind() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+async fn connected() -> (WsGateway, mpsc::Receiver<ServerEvent>, Server) {
+    let (listener, url) = bind().await;
+    let (client, server) = tokio::join!(WsGateway::connect(&url), handshake(listener));
+    let (gateway, events) = client.unwrap();
+    (gateway, events, server)
+}
+
+async fn next_event(events: &mut mpsc::Receiver<ServerEvent>) -> Option<ServerEvent> {
+    timeout(WAIT, events.recv()).await.expect("timed out")
+}
+
+fn film_dto() -> MediaItemDto {
+    MediaItemDto {
+        fingerprint: "film".into(),
+        title: "Film".into(),
+        duration_ms: 5_400_000,
+    }
+}
+
+fn film() -> MediaItem {
+    MediaItem::new(
+        MediaFingerprint::parse("film").unwrap(),
+        MediaTitle::parse("Film").unwrap(),
+        Millis(5_400_000),
+    )
+    .unwrap()
+}
+
+fn name(s: &str) -> DisplayName {
+    DisplayName::parse(s).unwrap()
+}
+
+fn member_dto(id: u64, name: &str) -> MemberDto {
+    MemberDto {
+        id,
+        display_name: name.into(),
+    }
+}
+
+fn code() -> RoomCode {
+    RoomCode::parse("K7Q2XM").unwrap()
+}
+
+fn snapshot(
+    revision: u64,
+    members: Vec<MemberDto>,
+    active: Option<ActiveMediaDto>,
+) -> RoomSnapshot {
+    RoomSnapshot {
+        code: "K7Q2XM".into(),
+        host: 1,
+        revision,
+        members,
+        media: vec![film_dto()],
+        active,
+        chat: vec![],
+    }
+}
+
+fn film_paused_at_0() -> ActiveMediaDto {
+    ActiveMediaDto {
+        fingerprint: "film".into(),
+        playback: PlaybackDto::Paused { at_ms: 0 },
+    }
+}
+
+/// Joins as Bo (member 2) with the server replying `snapshot`.
+async fn joined(snapshot_revision: u64) -> (WsGateway, mpsc::Receiver<ServerEvent>, Server) {
+    let (gateway, events, mut server) = connected().await;
+    let join = gateway.join_room(code(), name("Bo"));
+    let script = async {
+        assert!(matches!(
+            recv(&mut server).await,
+            ClientMessage::JoinRoom { request_id: 1, .. }
+        ));
+        send(
+            &mut server,
+            &ServerMessage::RoomJoined {
+                request_id: 1,
+                member_id: 2,
+                room: snapshot(
+                    snapshot_revision,
+                    vec![member_dto(1, "Ana"), member_dto(2, "Bo")],
+                    Some(film_paused_at_0()),
+                ),
+            },
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(join, script);
+    result.unwrap();
+    (gateway, events, server)
+}
+
+#[tokio::test]
+async fn connect_says_hello_and_waits_for_welcome() {
+    let (_gateway, _events, _server) = connected().await;
+}
+
+#[tokio::test]
+async fn refused_hello_is_a_connect_error() {
+    let (listener, url) = bind().await;
+    let script = async {
+        let mut server = accept(listener).await;
+        recv(&mut server).await;
+        send(
+            &mut server,
+            &ServerMessage::Error {
+                request_id: None,
+                code: ErrorCode::UnsupportedVersion,
+                message: "use v1".into(),
+            },
+        )
+        .await;
+        server
+    };
+    let (result, _server) = tokio::join!(WsGateway::connect(&url), script);
+    match result {
+        Err(ConnectError::Refused(m)) => assert_eq!(m, "use v1"),
+        Err(other) => panic!("unexpected error {other:?}"),
+        Ok(_) => panic!("connect should fail"),
+    }
+}
+
+#[tokio::test]
+async fn create_room_returns_the_snapshot() {
+    let (gateway, mut events, mut server) = connected().await;
+    let create = gateway.create_room(name("Ana"), vec![film()]);
+    let script = async {
+        assert_eq!(
+            recv(&mut server).await,
+            ClientMessage::CreateRoom {
+                request_id: 1,
+                display_name: "Ana".into(),
+                media: vec![film_dto()],
+            }
+        );
+        send(
+            &mut server,
+            &ServerMessage::RoomCreated {
+                request_id: 1,
+                member_id: 1,
+                room: snapshot(0, vec![member_dto(1, "Ana")], None),
+            },
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(create, script);
+    assert_eq!(
+        result.unwrap(),
+        RoomViewParts {
+            code: code(),
+            me: MemberId(1),
+            host: MemberId(1),
+            revision: Revision(0),
+            members: vec![Member {
+                id: MemberId(1),
+                name: name("Ana")
+            }],
+            media: vec![film()],
+            active: None,
+        }
+    );
+    assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn refused_join_is_a_gateway_error() {
+    let (gateway, _events, mut server) = connected().await;
+    let join = gateway.join_room(code(), name("Bo"));
+    let script = async {
+        assert!(matches!(
+            recv(&mut server).await,
+            ClientMessage::JoinRoom { request_id: 1, .. }
+        ));
+        send(
+            &mut server,
+            &ServerMessage::Error {
+                request_id: Some(1),
+                code: ErrorCode::RoomNotFound,
+                message: "no such room".into(),
+            },
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(join, script);
+    assert_eq!(
+        result.unwrap_err(),
+        GatewayError::Rejected(Rejection {
+            reason: RejectReason::RoomNotFound,
+            message: "no such room".into(),
+        })
+    );
+}
+
+fn server_script() -> [ServerMessage; 6] {
+    [
+        ServerMessage::Accepted {
+            request_id: 2,
+            revision: 3,
+        },
+        ServerMessage::PlaybackChanged {
+            revision: 3,
+            active: Some(ActiveMediaDto {
+                fingerprint: "film".into(),
+                playback: PlaybackDto::Playing {
+                    from_ms: 0,
+                    since_server_ms: 50_000,
+                },
+            }),
+        },
+        ServerMessage::Error {
+            request_id: Some(3),
+            code: ErrorCode::NotHost,
+            message: "host only".into(),
+        },
+        ServerMessage::TimePong {
+            request_id: 4,
+            client_sent_ms: 1_000,
+            server_ms: 50_120,
+        },
+        ServerMessage::MemberJoined {
+            revision: 4,
+            member: member_dto(3, "Cy"),
+        },
+        ServerMessage::MemberLeft {
+            revision: 5,
+            member_id: 1,
+            host: 2,
+        },
+    ]
+}
+
+fn expected_events() -> [ServerEvent; 6] {
+    [
+        ServerEvent::Accepted {
+            revision: Revision(3),
+        },
+        ServerEvent::Update(RoomUpdate::PlaybackChanged {
+            active: Some(ActiveMedia::new(
+                MediaFingerprint::parse("film").unwrap(),
+                PlaybackState::playing(Millis(0), ServerInstant(50_000), Millis(5_400_000))
+                    .unwrap(),
+            )),
+            revision: Revision(3),
+        }),
+        ServerEvent::Rejected(Rejection {
+            reason: RejectReason::NotHost,
+            message: "host only".into(),
+        }),
+        ServerEvent::Pong {
+            sent: LocalInstant(1_000),
+            server: ServerInstant(50_120),
+        },
+        ServerEvent::Update(RoomUpdate::MemberJoined {
+            member: Member {
+                id: MemberId(3),
+                name: name("Cy"),
+            },
+            revision: Revision(4),
+        }),
+        ServerEvent::Update(RoomUpdate::MemberLeft {
+            member: MemberId(1),
+            host: MemberId(2),
+            revision: Revision(5),
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn requests_and_replies_keep_wire_order() {
+    let (gateway, mut events, mut server) = joined(2).await;
+    gateway.send_intent(PlaybackIntent::Play).await.unwrap();
+    gateway.select_media(None).await.unwrap();
+    gateway.ping(LocalInstant(1_000)).await.unwrap();
+    gateway
+        .send_intent(PlaybackIntent::Seek(Millis(60_000)))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::Play { request_id: 2 }
+    );
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::SelectMedia {
+            request_id: 3,
+            fingerprint: None
+        }
+    );
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::TimePing {
+            request_id: 4,
+            client_sent_ms: 1_000
+        }
+    );
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::Seek {
+            request_id: 5,
+            position_ms: 60_000
+        }
+    );
+    for message in &server_script() {
+        send(&mut server, message).await;
+    }
+    for want in expected_events() {
+        assert_eq!(next_event(&mut events).await, Some(want));
+    }
+}
+
+#[tokio::test]
+async fn server_close_is_disconnected() {
+    let (gateway, mut events, server) = connected().await;
+    drop(server);
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Disconnected)
+    );
+    assert_eq!(next_event(&mut events).await, None);
+    assert_eq!(
+        gateway.send_intent(PlaybackIntent::Play).await,
+        Err(GatewayError::Disconnected)
+    );
+}
+
+#[tokio::test]
+async fn close_while_waiting_fails_the_call() {
+    let (gateway, _events, mut server) = connected().await;
+    let join = gateway.join_room(code(), name("Bo"));
+    let script = async {
+        assert!(matches!(
+            recv(&mut server).await,
+            ClientMessage::JoinRoom { .. }
+        ));
+        drop(server);
+    };
+    let (result, ()) = tokio::join!(join, script);
+    assert_eq!(result.unwrap_err(), GatewayError::Disconnected);
+}
+
+#[tokio::test]
+async fn violations_disconnect() {
+    let playback_other = ServerMessage::PlaybackChanged {
+        revision: 3,
+        active: Some(ActiveMediaDto {
+            fingerprint: "other".into(),
+            playback: PlaybackDto::Paused { at_ms: 0 },
+        }),
+    };
+    let welcome = ServerMessage::Welcome {
+        protocol_version: 1,
+    };
+    for case in 0..3 {
+        let (_gateway, mut events, mut server) = joined(2).await;
+        match case {
+            0 => send_text(&mut server, "{nope").await,
+            1 => send(&mut server, &playback_other).await,
+            _ => send(&mut server, &welcome).await,
+        }
+        assert_eq!(
+            next_event(&mut events).await,
+            Some(ServerEvent::Disconnected),
+            "case {case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn leave_closes_quietly() {
+    let (gateway, mut events, mut server) = joined(2).await;
+    gateway.leave().await;
+    let end = timeout(WAIT, server.next()).await.expect("timed out");
+    assert!(matches!(end, None | Some(Err(_) | Ok(Message::Close(_)))));
+    assert_eq!(next_event(&mut events).await, None);
+}
+
+#[tokio::test]
+#[ignore = "needs network"]
+async fn wss_handshake_reaches_a_public_server() {
+    let result = WsGateway::connect("wss://echo.websocket.org").await;
+    assert!(
+        matches!(result, Err(ConnectError::Protocol(_))),
+        "unexpected: {:?}",
+        result.map(|_| ())
+    );
+}

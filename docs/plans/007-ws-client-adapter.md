@@ -692,3 +692,34 @@ helper (`host_creates`, `guest_joins`, `ana_plays`, `bo_pauses`,
 - Commit (or snapshot) before starting, so the verifier can diff.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` agent (Sonnet), 1 run, 0 follow-up
+  round-trips. About 110k tokens, 16 tool calls, about 3.7 min.
+- **Deviations found in verification:** none that needed a fix. The
+  implementer reported these, and all of them are acceptable:
+  - Two clippy-forced edits: `clone_from` instead of
+    `= parts.media.clone()` (`assigning_clones`), and backticks around a
+    doc identifier.
+  - Gateway test 5 was over 100 lines. Its server script and expected
+    events moved into `server_script()`/`expected_events()` helpers, with
+    the values unchanged.
+  - `assert_eq!(.., Vec::<PlayerCommand>::new())` instead of
+    `is_empty()` (`assert_is_empty`).
+  - Small test helpers the plan left open (`bind`, `send_text`, `joined`,
+    `parts`, `playing_at`) and a private `media_item` in `mapping.rs`.
+  - No scope creep. Nothing changed outside "Files to touch". The only
+    `#[allow]` is the copied test-file `unwrap_used`/`expect_used` one.
+- **Checks (re-run by the verifier):** `scripts/check.sh` passed (fmt,
+  clippy, 245 tests passed with 1 ignored, deps with 7 crates). The
+  `--ignored` wss test passed against `echo.websocket.org`. `bin-e2e`
+  passed 3 of 3 re-runs (the implementer ran 5 of 5). `cargo tree` depth 1
+  is exactly as listed. `ring` is absent.
+- **Plan inaccuracies:**
+  - `cargo tree -i ring` prints `warning: nothing to print.` on this cargo,
+    not `did not match any packages`.
+  - `leave_closes_quietly` takes about 2 s (`CLOSE_TIMEOUT`), because the
+    scripted server doesn't read until `leave` returns. This is expected.
+  - tokio-tungstenite 0.29 is also in the lockfile, through axum, and only
+    on the server side. The client builds only 0.30.
+- **Verdict:** routing paid off. A long, fully specified adapter plan
+  (about 1,600 lines) landed in one cheap run with no corrections.

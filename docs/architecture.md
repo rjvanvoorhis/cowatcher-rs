@@ -29,16 +29,16 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–006 are done: the full server side, the client's pure sync
-logic, and the client `app` layer. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+Plans 001–007 are done: the full server side, the client's pure sync
+logic, the client `app` layer, and the client WebSocket adapter. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
    estimation, applying room updates to a `RoomView`, handling player
    events through the `EchoFilter`, periodic drift correction, playback
    requests); in-memory fakes. Settles the client event-loop shape.
-2. **`adapter-ws-client`:** implements `SessionGateway`; a
-   two-clients-one-server test against the real server.
+2. **`adapter-ws-client`** [done] (plan 007): implements `SessionGateway`; a
+   two-clients-one-server test against the real server (`bin-e2e`).
 3. **`adapter-player-mpv`:** a Unix socket first, then the Windows named
    pipe. Check IPC commands and events against a live mpv (installed on the
    dev machine).
@@ -264,12 +264,13 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`, `ServerTime`; client: ports and `ClientSession` |
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
-| `adapter-ws-client` (WebSocket client; implements `SessionGateway`) | client | [next] |
+| `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [next] |
 | `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
 | `bin-client` | client | [next] |
+| `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
 production directly, as long as rooms stay ephemeral (same reasoning as an
@@ -499,6 +500,45 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   another item. The host's file becomes the room's only item and is
   selected right after creation. A joiner joins before opening the player,
   so a wrong code fails before mpv starts.
+
+- **Client TLS: rustls with its default provider (aws-lc-rs) and webpki
+  roots** (user decision, plan 007). Clients reach the server through
+  Tailscale Funnel, which serves a Let's Encrypt certificate; the roots are
+  compiled in, so the OS certificate store doesn't matter. The
+  `rustls-tls-webpki-roots` feature of tokio-tungstenite brings no crypto
+  provider, so `WsGateway::connect` installs aws-lc-rs explicitly (ring's
+  `default_provider` is deprecated). The `aws-lc-sys` cross-compile to
+  `x86_64-pc-windows-gnu` is unverified; that check belongs to roadmap 6,
+  with native-tls as a Windows-only fallback.
+- **Whole-system tests live in a test-only crate, `bin-e2e`** (user
+  decision, plan 007). Adapters may not depend on each other, dev
+  dependencies included, so a test that needs both WebSocket adapters goes
+  in a `bin-*` crate, which may depend on any adapter.
+- **The client adapter remembers the room's media list** (user decision,
+  plan 007). `ActiveMediaDto` carries only a fingerprint, but
+  `PlaybackState` needs the item's duration, so the connection keeps the
+  snapshot's `MediaItem`s and looks the active item up there. No protocol
+  change. A fingerprint not in the list is a protocol violation. Revisit
+  when `add_media` goes on the wire: the adapter must then extend its list.
+- **Connecting is not part of `SessionGateway`** (plan 007).
+  `WsGateway::connect(url)` does the TCP/TLS/WebSocket handshake and
+  `hello`/`welcome` within `CONNECT_TIMEOUT` (10 s) and returns the gateway
+  plus an event receiver that `bin-client` merges into its input channel.
+  One task owns the socket (no `split()`), so tungstenite answers Ping
+  frames while it reads, and events arrive in wire order.
+- **Any server output the client adapter can't map is a protocol
+  violation** (plan 007): bad JSON, a binary frame, a domain parse failure,
+  a reply to an unknown request id, or a `welcome` after the handshake. The
+  adapter logs it, closes the socket, and reports `ServerEvent::Disconnected`.
+  Server and client are built from one workspace, so nothing tolerates
+  unknown messages.
+- **`leave` closes the socket quietly** (plan 007): no `Disconnected`
+  event; the event channel just ends. The same happens when every
+  `WsGateway` or the event receiver is dropped.
+- **No dead-link timeout in the client adapter yet** (plan 007). The
+  session's `time_ping` every 10 s keeps the Funnel connection busy;
+  detecting a silently dead link only pays off together with reconnecting
+  (open question 6).
 
 ## Open questions
 

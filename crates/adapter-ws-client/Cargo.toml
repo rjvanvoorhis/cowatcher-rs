@@ -1,0 +1,21 @@
+[package]
+name = "adapter-ws-client"
+description = "Client-side WebSocket adapter: implements SessionGateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app.workspace = true
+domain.workspace = true
+protocol.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+rustls.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "net"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,302 @@
+//! Two client sessions and the real server, over real sockets, in one process.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers outside #[test] fns; a panic is the failure report"
+)]
+
+use adapter_ws_client::WsGateway;
+use adapter_ws_server::{Broadcaster, Handlers, router};
+use app::client::ports::{MediaPlayer, ServerEvent};
+use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest};
+use app::server::create_room::CreateRoom;
+use app::server::join_room::JoinRoom;
+use app::server::leave_room::LeaveRoom;
+use app::server::select_media::SelectMedia;
+use app::server::server_time::ServerTime;
+use app::server::submit_intent::SubmitIntent;
+use app::testing::{
+    FakePlayer, FixedFingerprinter, InMemoryRooms, ManualClock, ManualLocalClock, SequentialIds,
+};
+use domain::drift::PlayerStatus;
+use domain::echo::PlayerCommand;
+use domain::ids::MemberId;
+use domain::media::{MediaFingerprint, MediaTitle};
+use domain::member::{DisplayName, Member};
+use domain::playback::{PlaybackIntent, PlaybackState};
+use domain::room::{ActiveMedia, Revision};
+use domain::time::{LocalInstant, Millis, ServerInstant};
+use domain::view::RoomUpdate;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(5);
+const DURATION: Millis = Millis(5_400_000);
+
+async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(ServerInstant(50_000)));
+    let rooms = Arc::new(InMemoryRooms::new());
+    let ids = Arc::new(SequentialIds::new());
+    let events = Arc::new(Broadcaster::new());
+    let handlers = Handlers {
+        create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
+        join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
+        leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
+        select_media: SelectMedia::new(rooms.clone(), events.clone()),
+        submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events),
+        server_time: ServerTime::new(clock.clone()),
+    };
+    let app = router(handlers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, rooms, clock)
+}
+
+struct Client {
+    session: ClientSession<WsGateway, Arc<FakePlayer>, Arc<ManualLocalClock>>,
+    events: mpsc::Receiver<ServerEvent>,
+    player: Arc<FakePlayer>,
+    clock: Arc<ManualLocalClock>,
+}
+
+/// Handles the next `count` events (5 s timeout each); each `handle` must
+/// return `Ok(None)`. Returns the events handled.
+async fn pump(client: &mut Client, count: usize) -> Vec<ServerEvent> {
+    let mut handled = Vec::new();
+    for _ in 0..count {
+        let event = timeout(WAIT, client.events.recv())
+            .await
+            .expect("timed out")
+            .expect("event channel closed");
+        let notice = client
+            .session
+            .handle(ClientInput::Server(event.clone()))
+            .await
+            .unwrap();
+        assert_eq!(notice, None);
+        handled.push(event);
+    }
+    handled
+}
+
+fn film() -> MediaFingerprint {
+    MediaFingerprint::parse("film").unwrap()
+}
+
+fn name(s: &str) -> DisplayName {
+    DisplayName::parse(s).unwrap()
+}
+
+fn parts(
+    addr: SocketAddr,
+    start: LocalInstant,
+) -> (Arc<FakePlayer>, Arc<ManualLocalClock>, String) {
+    (
+        Arc::new(FakePlayer::new(DURATION)),
+        Arc::new(ManualLocalClock::new(start)),
+        format!("ws://{addr}/ws"),
+    )
+}
+
+fn playback_changed(revision: u64, active: ActiveMedia) -> ServerEvent {
+    ServerEvent::Update(RoomUpdate::PlaybackChanged {
+        active: Some(active),
+        revision: Revision(revision),
+    })
+}
+
+fn film_paused(at: u64) -> ActiveMedia {
+    ActiveMedia::new(film(), PlaybackState::paused(Millis(at), DURATION).unwrap())
+}
+
+fn film_playing(from: u64, since: u64) -> ActiveMedia {
+    ActiveMedia::new(
+        film(),
+        PlaybackState::playing(Millis(from), ServerInstant(since), DURATION).unwrap(),
+    )
+}
+
+async fn host_creates(addr: SocketAddr) -> Client {
+    let (player, clock, url) = parts(addr, LocalInstant(1_000));
+    let (gateway, events) = WsGateway::connect(&url).await.unwrap();
+    let session = ClientSession::create(
+        gateway,
+        player.clone(),
+        clock.clone(),
+        FixedFingerprinter::new(film()),
+        CreateRequest {
+            name: name("Ana"),
+            title: MediaTitle::parse("Film").unwrap(),
+            file: "film.mkv".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut ana = Client {
+        session,
+        events,
+        player,
+        clock,
+    };
+    let handled = pump(&mut ana, 7).await;
+    let accepted = ServerEvent::Accepted {
+        revision: Revision(1),
+    };
+    let changed = playback_changed(1, film_paused(0));
+    let pong = ServerEvent::Pong {
+        sent: LocalInstant(1_000),
+        server: ServerInstant(50_000),
+    };
+    assert_eq!(handled.iter().filter(|e| **e == accepted).count(), 1);
+    assert_eq!(handled.iter().filter(|e| **e == changed).count(), 1);
+    assert_eq!(handled.iter().filter(|e| **e == pong).count(), 5);
+    assert_eq!(ana.session.offset().map(|o| o.offset_ms()), Some(49_000));
+    assert_eq!(ana.player.take_commands(), Vec::<PlayerCommand>::new());
+    assert_eq!(ana.session.view().revision(), Revision(1));
+    ana
+}
+
+async fn guest_joins(addr: SocketAddr, ana: &mut Client) -> Client {
+    let (player, clock, url) = parts(addr, LocalInstant(7_000));
+    let (gateway, events) = WsGateway::connect(&url).await.unwrap();
+    let session = ClientSession::join(
+        gateway,
+        player.clone(),
+        clock.clone(),
+        FixedFingerprinter::new(film()),
+        JoinRequest {
+            code: ana.session.view().code().clone(),
+            name: name("Bo"),
+            file: "film.mkv".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut bo = Client {
+        session,
+        events,
+        player,
+        clock,
+    };
+    let pong = ServerEvent::Pong {
+        sent: LocalInstant(7_000),
+        server: ServerInstant(50_000),
+    };
+    assert_eq!(pump(&mut bo, 5).await, vec![pong; 5]);
+    assert_eq!(bo.session.offset().map(|o| o.offset_ms()), Some(43_000));
+    assert_eq!(bo.session.view().revision(), Revision(2));
+    assert_eq!(bo.session.view().me(), MemberId(2));
+    assert_eq!(bo.player.take_commands(), Vec::<PlayerCommand>::new());
+    let joined = ServerEvent::Update(RoomUpdate::MemberJoined {
+        member: Member {
+            id: MemberId(2),
+            name: name("Bo"),
+        },
+        revision: Revision(2),
+    });
+    assert_eq!(pump(ana, 1).await, vec![joined]);
+    bo
+}
+
+async fn ana_plays(ana: &mut Client, bo: &mut Client) {
+    let notice = ana
+        .session
+        .handle(ClientInput::Request(PlaybackIntent::Play))
+        .await
+        .unwrap();
+    assert_eq!(notice, None);
+    let changed = playback_changed(3, film_playing(0, 50_000));
+    let accepted = ServerEvent::Accepted {
+        revision: Revision(3),
+    };
+    assert_eq!(pump(ana, 2).await, vec![accepted, changed.clone()]);
+    assert_eq!(ana.player.take_commands(), vec![PlayerCommand::Resume]);
+    assert_eq!(pump(bo, 1).await, vec![changed]);
+    assert_eq!(bo.player.take_commands(), vec![PlayerCommand::Resume]);
+}
+
+fn playing_at(position: u64) -> PlayerStatus {
+    PlayerStatus {
+        position: Millis(position),
+        paused: false,
+        seeking: false,
+    }
+}
+
+async fn bo_pauses(server_clock: &ManualClock, ana: &mut Client, bo: &mut Client) {
+    let by = Millis(10_000);
+    server_clock.advance(by);
+    ana.clock.advance(by);
+    bo.clock.advance(by);
+    ana.player.set_status(playing_at(9_000));
+    bo.player.set_status(playing_at(10_000));
+
+    let notice = bo
+        .session
+        .handle(ClientInput::Request(PlaybackIntent::Pause))
+        .await
+        .unwrap();
+    assert_eq!(notice, None);
+    let changed = playback_changed(4, film_paused(10_000));
+    let accepted = ServerEvent::Accepted {
+        revision: Revision(4),
+    };
+    assert_eq!(pump(bo, 2).await, vec![accepted, changed.clone()]);
+    assert_eq!(bo.player.take_commands(), vec![PlayerCommand::Pause]);
+    assert_eq!(pump(ana, 1).await, vec![changed]);
+    assert_eq!(
+        ana.player.take_commands(),
+        vec![PlayerCommand::Seek(Millis(10_000)), PlayerCommand::Pause]
+    );
+    let settled = PlayerStatus {
+        position: Millis(10_000),
+        paused: true,
+        seeking: false,
+    };
+    assert_eq!(ana.player.status().await, Ok(settled));
+    assert_eq!(bo.player.status().await, Ok(settled));
+}
+
+async fn both_leave(ana: Client, mut bo: Client, rooms: &InMemoryRooms) {
+    let Client {
+        session,
+        mut events,
+        ..
+    } = ana;
+    session.leave().await;
+    assert_eq!(timeout(WAIT, events.recv()).await.expect("timed out"), None);
+    let left = ServerEvent::Update(RoomUpdate::MemberLeft {
+        member: MemberId(1),
+        host: MemberId(2),
+        revision: Revision(5),
+    });
+    assert_eq!(pump(&mut bo, 1).await, vec![left]);
+    assert!(bo.session.view().is_host());
+    assert_eq!(bo.session.view().members().len(), 1);
+
+    bo.session.leave().await;
+    timeout(WAIT, async {
+        while !rooms.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("room was not removed");
+}
+
+#[tokio::test]
+async fn two_clients_stay_in_step() {
+    let (addr, rooms, server_clock) = start_with_clock().await;
+    let mut ana = host_creates(addr).await;
+    let mut bo = guest_joins(addr, &mut ana).await;
+    ana_plays(&mut ana, &mut bo).await;
+    bo_pauses(&server_clock, &mut ana, &mut bo).await;
+    both_leave(ana, bo, &rooms).await;
+}

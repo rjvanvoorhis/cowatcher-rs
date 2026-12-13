@@ -1,0 +1,18 @@
+[package]
+name = "bin-e2e"
+description = "Whole-system tests: the real server with real client adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+adapter-ws-server.workspace = true
+adapter-ws-client.workspace = true
+app.workspace = true
+domain.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
+
+[lints]
+workspace = true
