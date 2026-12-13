@@ -136,6 +136,26 @@ impl EchoFilter {
         self.expected.len()
     }
 
+    /// Drops expectations older than [`ECHO_WINDOW`] at `now`, so a command
+    /// whose echo never came stops counting as pending.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::echo::{EchoFilter, PlayerCommand};
+    /// use domain::time::LocalInstant;
+    ///
+    /// let mut filter = EchoFilter::new();
+    /// filter.expect(PlayerCommand::Pause, LocalInstant(0));
+    /// filter.expire(LocalInstant(3_000)); // exactly at the window: kept
+    /// assert_eq!(filter.pending(), 1);
+    /// filter.expire(LocalInstant(3_001));
+    /// assert_eq!(filter.pending(), 0);
+    /// ```
+    pub fn expire(&mut self, now: LocalInstant) {
+        self.drop_expired(now);
+    }
+
     fn drop_expired(&mut self, at: LocalInstant) {
         self.expected
             .retain(|(_, sent)| at.saturating_since(*sent) <= ECHO_WINDOW);

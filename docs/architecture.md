@@ -1,7 +1,9 @@
 # Architecture
 
 Status key: **[done]** implemented, **[next]** planned for the first pass,
-**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004); the
+**[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004). The client's sync logic
+(plan 005) and its `app` layer (plan 006: ports, `ClientSession`, fakes)
+exist, but no client adapter or binary yet; the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -27,10 +29,10 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–005 are done: the full server side, plus the client's pure sync
-logic. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+Plans 001–006 are done: the full server side, the client's pure sync
+logic, and the client `app` layer. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
-1. **Client `app` layer** [next]: ports `SessionGateway`, `MediaPlayer`,
+1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
    estimation, applying room updates to a `RoomView`, handling player
    events through the `EchoFilter`, periodic drift correction, playback
@@ -57,15 +59,17 @@ logic. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [next] |
 | Server | Timing | `ServerTime` [done] (answer a time-sync ping with the server clock) |
-| Client | Session | `CreateRoom` [next], `JoinRoom` [next], `LeaveRoom` [next] (through the `SessionGateway` port) |
-| Client | Media | `VerifyMedia` [next] (fingerprint the local file and compare it with the room's) |
-| Client | Playback | `RequestPlay`/`RequestPause`/`RequestSeek` [next] (user intent -> server), `ApplyRoomState` [next] (server state -> local player), `HandlePlayerEvent` [next] (local player event -> intent, unless it is an echo), `CorrectDrift` [next] (periodic check against the room state) |
-| Client | Timing | `EstimateClockOffset` [next] |
+| Client | Session | `CreateRoom` [done], `JoinRoom` [done], `LeaveRoom` [done] (`ClientSession::create`/`join`/`leave`, through the `SessionGateway` port) |
+| Client | Media | `VerifyMedia` [done] (the loaded file's fingerprint must be the active item's, or the player is held paused) |
+| Client | Playback | `RequestPlay`/`RequestPause`/`RequestSeek` [done] (user intent -> server), `ApplyRoomState` [done] (server state -> local player), `HandlePlayerEvent` [done] (local player event -> intent, unless it is an echo), `CorrectDrift` [done] (after every input but player events) |
+| Client | Timing | `EstimateClockOffset` [done] |
 | Client | Chat | `SendChat` [next]; incoming chat is applied to client state for the UI |
 
 Use cases don't know who invoked them. The server's WebSocket adapter drives
-server use cases; the client's event loop (UI input, inbound server events,
-player events, a timer) drives client use cases.
+server use cases. On the client, the client use cases are methods of one
+`app::client::session::ClientSession`, driven by `ClientInput`s (server
+events, player events, UI requests, a timer tick) that `bin-client` merges
+into one channel (see Decisions).
 
 ## Domain model
 
@@ -136,6 +140,11 @@ sent_at: ServerInstant }` copies the author's name so history survives the
 author leaving. `ChatHistory` keeps the last `CHAT_HISTORY_CAPACITY` (500)
 messages; `ChatSeq` starts at 1 and never resets or repeats.
 
+**PendingRequests** [done]: `domain::pending`. The client's unanswered
+requests: a count, plus the highest revision an `accepted` reported.
+`is_settled(view_revision)` is true when nothing is outstanding and the
+view has reached that revision. Stray replies saturate at zero.
+
 **ClockOffset** [done]: `domain::clock`. A `TimeSample { sent: LocalInstant,
 server: ServerInstant, received: LocalInstant }` (`ReceivedBeforeSent` if
 received < sent) gives a `ClockOffset { offset_ms: i64, uncertainty }`:
@@ -158,7 +167,8 @@ nudging may come later.
 Resumed | Seeked { to }`) as `Echo` or `User`. A matching expectation within
 `ECHO_WINDOW` (3,000 ms local) is used up; seek echoes match within
 `SEEK_ECHO_TOLERANCE` (250 ms). `PlayerEvent::intent()` turns a user action
-into a `PlaybackIntent`.
+into a `PlaybackIntent`. `expire(now)` drops stale expectations without
+classifying anything.
 
 **RoomView** [done]: `domain::view`. The client's copy of a room, built from
 `RoomViewParts` (`me` and `host` must be members, and the active item must
@@ -197,8 +207,8 @@ clients can build one.
   echo or a genuine user action. This classification is pure logic in `domain`.
 - **Same media check:** a room offers a list of media items, each identified
   by fingerprint, and the host picks the active one. A member checks its local
-  file against the active item's fingerprint before playing; when and how is
-  still open (question 5).
+  file against the active item's fingerprint: at session start and whenever
+  the active item changes. A mismatch holds the player paused (see Decisions).
 
 ## Ports (traits in `app`)
 
@@ -222,11 +232,27 @@ Server (`app::server::ports`):
 Each port has forwarding impls for `&T` and `Arc<T>`. Fakes and the production
 in-memory store live in `app::testing` (`InMemoryRooms`, `SequentialIds`).
 
-Client (`app::client`): `SessionGateway` (the connection to the server: create /
-join / leave, send intent, send chat, ping), `MediaPlayer` (load, play, pause,
-seek, report position; its events reach the client through the driving event
-loop), `MediaFingerprinter`, and a client-state sink or snapshot the UI reads
-(shape not decided; see Open questions).
+Client (`app::client::ports`) [done], with the same async/forwarding style:
+- `LocalClock`: sync `now() -> LocalInstant`, monotonic. Fake:
+  `app::testing::ManualLocalClock`.
+- `SessionGateway`: `create_room`/`join_room` await the reply and return
+  `RoomViewParts`. `send_intent`, `select_media`, and `ping(sent)` return
+  once queued; their replies arrive later as `ServerEvent`s (`Update`,
+  `Accepted { revision }`, `Rejected(Rejection)`, `Pong { sent, server }`,
+  `Disconnected`), all through one channel in wire order. `leave` closes
+  the connection. `GatewayError` is `Rejected | Disconnected`, and
+  `RejectReason` maps protocol codes: `room_not_found`, `room_full`,
+  `not_host`, `no_active_media`, and `invalid_request` to their own
+  variants; anything else to `Internal`. Fake: `FakeGateway`. Chat isn't
+  on it yet.
+- `MediaPlayer`: `load(path)` opens the file paused at the start and
+  returns its duration; `status() -> PlayerStatus`; `command(PlayerCommand)`.
+  Its `PlayerEvent`s reach the session as inputs, never through a
+  callback. Fake: `FakePlayer` (applies commands to its status).
+- `MediaFingerprinter`: `fingerprint(path)`. Fake: `FixedFingerprinter`.
+The UI reads the session's accessors (`view`, `offset`, `active_is_local`)
+and the `Notice`s `handle` returns; a richer snapshot or sink waits for the
+UI.
 
 ## Crate layout
 
@@ -235,7 +261,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | Crate | Side | Status |
 |---|---|---|
 | `domain` | both | [done] (rooms, members, media, chat, playback, clock offset, client drift, echo, and room view) |
-| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`; client: [next] |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`, `ServerTime`; client: ports and `ClientSession` |
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`) | client | [next] |
@@ -442,6 +468,38 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   mismatch blocks playing that item with a clear message rather than warning,
   because with identical copies a mismatch means the wrong file.
 
+- **The client is one `ClientSession` per joined room, driven by one input
+  enum** (user decision, plan 006). Applying updates, handling player
+  events, drift correction, and offset estimation share mutable state, so
+  they are methods of one struct with `handle(ClientInput)`, not one struct
+  per use case as on the server. `bin-client` merges server events, player
+  events, UI requests, and a timer tick into one mpsc channel and calls
+  `handle` in a loop.
+- **In-room client requests return once queued and are answered later**
+  (user decision, plan 006). Only creating and joining a room wait for the
+  reply. `accepted`, `error`, and `time_pong` come back as inputs, so the
+  loop never waits out a round trip. Pong receive times are read when the
+  loop handles them; queueing delay only inflates a sample's round trip,
+  which the lowest-round-trip estimate discards. No request ids cross the
+  port: replies come back in order.
+- **No drift correction while this client's own requests are unresolved**
+  (user decision, plan 006): until every request is answered and the view
+  has reached the highest accepted revision (`PendingRequests`). Otherwise
+  a tick between a user's pause and its broadcast would resume the player.
+  Room updates still apply to the view meanwhile. Likewise, no correction
+  while an echo is still expected (`EchoFilter::expire` first, so one lost
+  echo can't block correction), to avoid duplicate commands and stray
+  expectations that could swallow a user action.
+- **A `RoomView` error ends the client session** (user decision, plan 006):
+  over one ordered WebSocket a `Gap` means a bug. Resync waits for open
+  question 6.
+- **The player follows the room only when the active item is the loaded
+  file** (plan 006); otherwise the session holds it paused, ignores its user
+  events, and reports `Notice::MediaMismatch` when the room switches to
+  another item. The host's file becomes the room's only item and is
+  selected right after creation. A joiner joins before opening the player,
+  so a wrong code fails before mpv starts.
+
 ## Open questions
 
 1. ~~Media player~~ Answered: mpv in its own window, driven over JSON IPC
@@ -452,7 +510,8 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 4. **Stale intents.** When `based_on` is older than the room's revision, apply
    anyway (last writer wins), or reject and let the client re-decide?
 5. ~~Fingerprint~~ Answered: copies are byte-identical, so the check is
-   strict, with size plus a hash of sampled chunks (see Decisions).
+   strict, with size plus a hash of sampled chunks, checked against the
+   active item when a session starts and whenever it changes (see Decisions).
 6. **Reconnecting** (raised in priority: the link to New Zealand will drop
    now and then). An empty room now closes immediately. Should a dropped
    client be able to rejoin as the same member (a reconnect token, and a grace

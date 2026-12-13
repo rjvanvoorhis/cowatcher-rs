@@ -10,6 +10,7 @@ pub mod echo;
 pub mod ids;
 pub mod media;
 pub mod member;
+pub mod pending;
 pub mod playback;
 pub mod room;
 pub mod time;

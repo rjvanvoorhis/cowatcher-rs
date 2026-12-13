@@ -1,7 +1,11 @@
-//! In-memory implementations of the server ports.
+//! In-memory implementations of the server and client ports.
 //!
 //! Used by tests, and by `bin-server` for its ephemeral, in-process room
 //! store: rooms are not meant to outlive the process.
+
+mod client;
+
+pub use client::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
 
 use crate::server::ports::{
     AfterUpdate, IdGenerator, RepositoryError, RoomEvent, RoomEvents, RoomRepository, ServerClock,
@@ -14,7 +18,7 @@ use std::future::{Future, ready};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

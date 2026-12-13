@@ -1,0 +1,465 @@
+//! Scenario tests for `ClientSession` (letters match the plan's table).
+
+use super::*;
+use crate::client::ports::{RejectReason, ServerEvent};
+use crate::testing::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
+use domain::drift::PlayerStatus;
+use domain::echo::PlayerCommand;
+use domain::ids::MemberId;
+use domain::member::Member;
+use domain::playback::PlaybackState;
+use domain::room::{ActiveMedia, Revision};
+use domain::view::RoomViewParts;
+use std::sync::Arc;
+
+type Session = ClientSession<Arc<FakeGateway>, Arc<FakePlayer>, Arc<ManualLocalClock>>;
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const FILM_MS: u64 = 5_400_000;
+
+struct Fx {
+    gateway: Arc<FakeGateway>,
+    player: Arc<FakePlayer>,
+    clock: Arc<ManualLocalClock>,
+    session: Session,
+}
+
+fn fp(name: &str) -> Result<MediaFingerprint, MediaError> {
+    MediaFingerprint::parse(name)
+}
+
+fn item(name: &str, title: &str, ms: u64) -> Result<MediaItem, Box<dyn std::error::Error>> {
+    Ok(MediaItem::new(
+        fp(name)?,
+        MediaTitle::parse(title)?,
+        Millis(ms),
+    )?)
+}
+
+fn member(id: u64, name: &str) -> Result<Member, Box<dyn std::error::Error>> {
+    Ok(Member {
+        id: MemberId(id),
+        name: DisplayName::parse(name)?,
+    })
+}
+
+fn parts() -> Result<RoomViewParts, Box<dyn std::error::Error>> {
+    Ok(RoomViewParts {
+        code: RoomCode::parse("K7Q2XM")?,
+        me: MemberId(2),
+        host: MemberId(1),
+        revision: Revision(4),
+        members: vec![member(1, "Ana")?, member(2, "Bo")?],
+        media: vec![
+            item("film", "Film", FILM_MS)?,
+            item("other", "Other", 3_000_000)?,
+        ],
+        active: Some(ActiveMedia::new(
+            fp("film")?,
+            PlaybackState::paused(Millis(0), Millis(FILM_MS))?,
+        )),
+    })
+}
+
+async fn fixture_with(fingerprinter: FixedFingerprinter) -> Result<Fx, Box<dyn std::error::Error>> {
+    let gateway = Arc::new(FakeGateway::new(Ok(parts()?)));
+    let player = Arc::new(FakePlayer::new(Millis(FILM_MS)));
+    let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
+    let session = ClientSession::join(
+        gateway.clone(),
+        player.clone(),
+        clock.clone(),
+        fingerprinter,
+        JoinRequest {
+            code: RoomCode::parse("K7Q2XM")?,
+            name: DisplayName::parse("Bo")?,
+            file: "film.mkv".into(),
+        },
+    )
+    .await?;
+    Ok(Fx {
+        gateway,
+        player,
+        clock,
+        session,
+    })
+}
+
+async fn fixture() -> Result<Fx, Box<dyn std::error::Error>> {
+    fixture_with(FixedFingerprinter::new(fp("film")?)).await
+}
+
+fn pong(sent: u64, server: u64) -> ClientInput {
+    ClientInput::Server(ServerEvent::Pong {
+        sent: LocalInstant(sent),
+        server: ServerInstant(server),
+    })
+}
+
+async fn synced() -> Result<Fx, Box<dyn std::error::Error>> {
+    let mut fx = fixture().await?;
+    fx.clock.set(LocalInstant(1_200));
+    fx.session.handle(pong(1_000, 50_120)).await?;
+    let _ = fx.gateway.take_calls();
+    let _ = fx.player.take_commands();
+    Ok(fx)
+}
+
+fn update(update: RoomUpdate) -> ClientInput {
+    ClientInput::Server(ServerEvent::Update(update))
+}
+
+fn playback_changed(
+    name: &str,
+    state: PlaybackState,
+    revision: u64,
+) -> Result<ClientInput, Box<dyn std::error::Error>> {
+    Ok(update(RoomUpdate::PlaybackChanged {
+        active: Some(ActiveMedia::new(fp(name)?, state)),
+        revision: Revision(revision),
+    }))
+}
+
+fn play(revision: u64) -> Result<ClientInput, Box<dyn std::error::Error>> {
+    playback_changed(
+        "film",
+        PlaybackState::playing(Millis(0), ServerInstant(50_000), Millis(FILM_MS))?,
+        revision,
+    )
+}
+
+fn status(position: u64, paused: bool) -> PlayerStatus {
+    PlayerStatus {
+        position: Millis(position),
+        paused,
+        seeking: false,
+    }
+}
+
+fn intents(fx: &Fx) -> Vec<GatewayCall> {
+    fx.gateway
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, GatewayCall::Intent(_)))
+        .collect()
+}
+
+/// Synced, clock at `10_980`, `play(5)` applied: commands are `[Seek(10_000), Resume]`.
+async fn after_remote_play() -> Result<Fx, Box<dyn std::error::Error>> {
+    let mut fx = synced().await?;
+    fx.clock.set(LocalInstant(10_980));
+    fx.session.handle(play(5)?).await?;
+    Ok(fx)
+}
+
+#[tokio::test]
+async fn c_pong_gives_an_offset() -> TestResult {
+    let mut fx = fixture().await?;
+    assert_eq!(fx.session.offset(), None);
+    fx.clock.set(LocalInstant(1_200));
+    fx.session.handle(pong(1_000, 50_120)).await?;
+    let offset = fx.session.offset().ok_or("no offset")?;
+    assert_eq!(offset.offset_ms(), 49_020);
+    assert_eq!(offset.uncertainty(), Millis(100));
+    Ok(())
+}
+
+#[tokio::test]
+async fn d_remote_play_corrects_the_player() -> TestResult {
+    let mut fx = synced().await?;
+    fx.clock.set(LocalInstant(10_980));
+    assert_eq!(fx.session.handle(play(5)?).await?, None);
+    assert_eq!(
+        fx.player.commands(),
+        vec![PlayerCommand::Seek(Millis(10_000)), PlayerCommand::Resume]
+    );
+    assert_eq!(fx.session.view().revision(), Revision(5));
+    Ok(())
+}
+
+#[tokio::test]
+async fn e_echoes_are_not_sent_as_intents() -> TestResult {
+    let mut fx = after_remote_play().await?;
+    fx.clock.set(LocalInstant(11_000));
+    fx.session
+        .handle(ClientInput::Player(PlayerEvent::Seeked {
+            to: Millis(10_000),
+        }))
+        .await?;
+    fx.session
+        .handle(ClientInput::Player(PlayerEvent::Resumed))
+        .await?;
+    assert_eq!(intents(&fx), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn f_lost_echoes_expire_then_correction_resumes() -> TestResult {
+    let mut fx = after_remote_play().await?;
+    let _ = fx.player.take_commands();
+    fx.player.set_status(status(0, true));
+    fx.clock.set(LocalInstant(13_980));
+    fx.session.handle(ClientInput::Tick).await?;
+    assert_eq!(fx.player.commands(), vec![]);
+    fx.clock.set(LocalInstant(13_981));
+    fx.session.handle(ClientInput::Tick).await?;
+    assert_eq!(
+        fx.player.commands(),
+        vec![PlayerCommand::Seek(Millis(13_001)), PlayerCommand::Resume]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn g_user_pause_holds_correction_until_settled() -> TestResult {
+    let mut fx = after_remote_play().await?;
+    fx.clock.set(LocalInstant(11_000));
+    for event in [
+        PlayerEvent::Seeked { to: Millis(10_000) },
+        PlayerEvent::Resumed,
+    ] {
+        fx.session.handle(ClientInput::Player(event)).await?;
+    }
+    let _ = fx.gateway.take_calls();
+    let _ = fx.player.take_commands();
+    fx.player.set_status(status(10_500, true));
+    fx.clock.set(LocalInstant(11_480));
+
+    fx.session
+        .handle(ClientInput::Player(PlayerEvent::Paused))
+        .await?;
+    assert_eq!(
+        intents(&fx),
+        vec![GatewayCall::Intent(PlaybackIntent::Pause)]
+    );
+    assert_eq!(fx.player.commands(), vec![]);
+
+    fx.clock.set(LocalInstant(11_500));
+    fx.session.handle(ClientInput::Tick).await?;
+    assert_eq!(fx.player.commands(), vec![]);
+
+    let accepted = ClientInput::Server(ServerEvent::Accepted {
+        revision: Revision(6),
+    });
+    fx.session.handle(accepted).await?;
+    assert_eq!(fx.player.commands(), vec![]);
+
+    let paused = playback_changed(
+        "film",
+        PlaybackState::paused(Millis(10_550), Millis(FILM_MS))?,
+        6,
+    )?;
+    fx.session.handle(paused).await?;
+    assert_eq!(fx.player.commands(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn h_own_request_holds_correction_until_accepted() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.set_status(status(0, false));
+    fx.session
+        .handle(ClientInput::Request(PlaybackIntent::Pause))
+        .await?;
+    assert_eq!(
+        intents(&fx),
+        vec![GatewayCall::Intent(PlaybackIntent::Pause)]
+    );
+    assert_eq!(fx.player.commands(), vec![]);
+    let accepted = ClientInput::Server(ServerEvent::Accepted {
+        revision: Revision(4),
+    });
+    fx.session.handle(accepted).await?;
+    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn i_rejection_is_a_notice() -> TestResult {
+    let mut fx = synced().await?;
+    fx.session
+        .handle(ClientInput::Request(PlaybackIntent::Play))
+        .await?;
+    let rejection = Rejection {
+        reason: RejectReason::NoActiveMedia,
+        message: "x".into(),
+    };
+    let notice = fx
+        .session
+        .handle(ClientInput::Server(ServerEvent::Rejected(
+            rejection.clone(),
+        )))
+        .await?;
+    assert_eq!(notice, Some(Notice::Rejected(rejection)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn j_gap_ends_the_session() -> TestResult {
+    let mut fx = synced().await?;
+    let joined = update(RoomUpdate::MemberJoined {
+        member: member(3, "Cy")?,
+        revision: Revision(6),
+    });
+    assert_eq!(
+        fx.session.handle(joined).await,
+        Err(SessionError::View(ViewError::Gap {
+            expected: Revision(5),
+            got: Revision(6)
+        }))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn k_stale_update_changes_nothing() -> TestResult {
+    let mut fx = synced().await?;
+    let before = fx.session.view().clone();
+    let joined = update(RoomUpdate::MemberJoined {
+        member: member(3, "Cy")?,
+        revision: Revision(4),
+    });
+    assert_eq!(fx.session.handle(joined).await?, None);
+    assert_eq!(fx.session.view(), &before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn l_other_media_holds_the_player_paused() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.set_status(status(0, false));
+    let other_paused = playback_changed(
+        "other",
+        PlaybackState::paused(Millis(0), Millis(3_000_000))?,
+        5,
+    )?;
+    let notice = fx.session.handle(other_paused).await?;
+    assert_eq!(
+        notice,
+        Some(Notice::MediaMismatch {
+            active: fp("other")?
+        })
+    );
+    assert!(!fx.session.active_is_local());
+    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+
+    fx.session
+        .handle(ClientInput::Player(PlayerEvent::Resumed))
+        .await?;
+    assert_eq!(intents(&fx), vec![]);
+
+    let other_playing = playback_changed(
+        "other",
+        PlaybackState::playing(Millis(0), ServerInstant(50_000), Millis(3_000_000))?,
+        6,
+    )?;
+    assert_eq!(fx.session.handle(other_playing).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn m_no_offset_no_correction() -> TestResult {
+    let mut fx = fixture().await?;
+    fx.clock.set(LocalInstant(10_980));
+    fx.session.handle(play(5)?).await?;
+    assert_eq!(fx.player.commands(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn n_pings_every_interval() -> TestResult {
+    let mut fx = synced().await?;
+    for at in [10_999, 11_000, 20_999, 21_000] {
+        fx.clock.set(LocalInstant(at));
+        fx.session.handle(ClientInput::Tick).await?;
+    }
+    assert_eq!(
+        fx.gateway.calls(),
+        vec![
+            GatewayCall::Ping(LocalInstant(11_000)),
+            GatewayCall::Ping(LocalInstant(21_000))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn o_oldest_sample_is_dropped_beyond_the_cap() -> TestResult {
+    let mut fx = fixture().await?;
+    fx.session.handle(pong(1_000, 50_000)).await?; // rtt 0 at clock 1_000
+    for i in 1..=16_u64 {
+        let sent = 2_000 * i;
+        fx.clock.set(LocalInstant(sent + 200));
+        fx.session.handle(pong(sent, sent + 49_100)).await?;
+        let offset = fx.session.offset().ok_or("no offset")?;
+        assert_eq!(offset.offset_ms(), 49_000, "i = {i}");
+        // The zero-rtt sample wins until it is dropped by the 17th sample.
+        let expected = if i == 16 { Millis(100) } else { Millis(0) };
+        assert_eq!(offset.uncertainty(), expected, "i = {i}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn p_disconnect_and_exit_end_the_session() -> TestResult {
+    let mut fx = synced().await?;
+    assert_eq!(
+        fx.session
+            .handle(ClientInput::Server(ServerEvent::Disconnected))
+            .await,
+        Err(SessionError::Gateway(GatewayError::Disconnected))
+    );
+    assert_eq!(
+        fx.session.handle(ClientInput::PlayerExited).await,
+        Err(SessionError::Player(PlayerError::Exited))
+    );
+    fx.gateway.disconnect();
+    assert_eq!(
+        fx.session
+            .handle(ClientInput::Request(PlaybackIntent::Play))
+            .await,
+        Err(SessionError::Gateway(GatewayError::Disconnected))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn q_no_active_item_holds_the_player_paused() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.set_status(status(0, false));
+    let cleared = update(RoomUpdate::PlaybackChanged {
+        active: None,
+        revision: Revision(5),
+    });
+    fx.session.handle(cleared).await?;
+    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn r_fingerprint_failure_fails_the_join() -> TestResult {
+    let gateway = Arc::new(FakeGateway::new(Ok(parts()?)));
+    let result = ClientSession::join(
+        gateway,
+        Arc::new(FakePlayer::new(Millis(FILM_MS))),
+        Arc::new(ManualLocalClock::new(LocalInstant(1_000))),
+        FixedFingerprinter::failing("x"),
+        JoinRequest {
+            code: RoomCode::parse("K7Q2XM")?,
+            name: DisplayName::parse("Bo")?,
+            file: "film.mkv".into(),
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(SessionError::Fingerprint(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn s_leave_closes_the_connection() -> TestResult {
+    let fx = synced().await?;
+    let gateway = fx.gateway.clone();
+    fx.session.leave().await;
+    assert_eq!(gateway.calls().last(), Some(&GatewayCall::Leave));
+    Ok(())
+}

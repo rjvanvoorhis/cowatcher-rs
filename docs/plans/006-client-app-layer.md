@@ -566,3 +566,42 @@ exactly `ECHO_WINDOW` (kept: still waiting), and 13_981 is one past
   first to keep a handle for assertions.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip (no
+  follow-ups). About 110k tokens, 16 tool uses, 3 min 7 s.
+- **Verification:**
+  - **Diff:** compared against `ed53c8e`. Only files in "Files to touch"
+    changed (4 modified, 6 new). No new `#[allow]`/`#[expect]`. `lock`
+    became `pub(super)`, as the plan allowed.
+  - **Domain:** `EchoFilter::expire` delegates to `drop_expired` (the
+    window boundary is kept). `PendingRequests` matches the sketch, with all
+    10 table rows.
+  - **Ports:** all four have `&P` and `Arc<P>` forwarding impls. The doc
+    comments carry the adapter contract (the `RejectReason` mapping, wire
+    order, load paused at the start). Every type comes from `domain`; there
+    are no parallel types.
+  - **Session:** `create`/`join` follow the ordered steps. `handle` is a
+    dispatcher that skips correction only after player events. `correct`
+    expires first, gates on echoes, pending requests, and the offset, and
+    copies `PlaybackState` before the await. The clock converts only
+    inside `domain::drift::correction`. Acceptance check 5's grep found
+    `ServerInstant(` only in doctest lines.
+  - **Tests:** scenarios C–S, one function each. Row G really tests the
+    hold: without it, the tick would send `Resume` (room playing, player
+    paused).
+- **Checks, re-run by the verifier:** `scripts/check.sh` all pass, 228 tests
+  (up from 198). Acceptance checks 1–6 pass (`cargo test -p app client`:
+  17 passed; `cargo tree -p app`: only `domain` and `thiserror`).
+- **Deviations:**
+  1. Accepted: `#[must_use]` on `take_calls`/`take_commands` (clippy
+     `must_use_candidate`), extra derives on `CreateRequest`/`JoinRequest`,
+     and `unwrap_or_default` in a fake's doctest.
+  2. **Fixed by hand:** in row O, the expected uncertainty for i < 15 was
+     read from the value under test, so the assertion was a no-op. It is
+     now `0` for every i ≤ 15 and `100` at i = 16.
+- **Notes for next time:** the largest diff so far (about 1,900 lines, most
+  of it doctests and fakes) for about 110k tokens, similar to plans 002–003.
+  Exact scenario rows with precomputed clock arithmetic carried over
+  without questions. The one slip was a "throughout" row that was vague
+  about the intermediate values: tables should state every expected value,
+  not just the boundary ones.
