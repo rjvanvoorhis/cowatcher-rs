@@ -1,5 +1,6 @@
-//! Start-up shared by the client binaries: connect, start mpv, then create
-//! or join a room.
+//! Start-up shared by the client binaries: [`connect`], then [`enter`]
+//! (start mpv, create or join a room). [`start`] does both; the window
+//! calls them apart so it can remember the connection in between.
 
 use crate::clock::MonotonicLocalClock;
 use adapter_fingerprint::SampledFingerprinter;
@@ -63,8 +64,28 @@ pub fn mpv_program(exe_dir: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("mpv"))
 }
 
-/// Connects, starts mpv, and creates or joins. On failure the player is
-/// already dropped and mpv has been given `PLAYER_EXIT_WAIT` to quit.
+/// A connected gateway, before mpv starts and the room is created or joined.
+pub struct Connected {
+    pub gateway: WsGateway,
+    pub server_events: mpsc::Receiver<ServerEvent>,
+}
+
+/// Connects and says hello.
+///
+/// # Errors
+///
+/// The server can't be reached, refused the passphrase, or broke the handshake.
+pub async fn connect(server: &str, passphrase: Option<&str>) -> anyhow::Result<Connected> {
+    let (gateway, server_events) = WsGateway::connect(server, passphrase)
+        .await
+        .with_context(|| format!("connecting to {server}"))?;
+    Ok(Connected {
+        gateway,
+        server_events,
+    })
+}
+
+/// Connects, starts mpv, and creates or joins ([`connect`] then [`enter`]).
 ///
 /// # Errors
 ///
@@ -75,9 +96,20 @@ pub async fn start(
     mpv: &MpvConfig,
     mode: Mode,
 ) -> anyhow::Result<Running> {
-    let (gateway, server_events) = WsGateway::connect(server, passphrase)
-        .await
-        .with_context(|| format!("connecting to {server}"))?;
+    enter(connect(server, passphrase).await?, mpv, mode).await
+}
+
+/// Starts mpv, then creates or joins. On failure the player is
+/// already dropped and mpv has been given `PLAYER_EXIT_WAIT` to quit.
+///
+/// # Errors
+///
+/// Starting mpv, or creating or joining the room, failed.
+pub async fn enter(connected: Connected, mpv: &MpvConfig, mode: Mode) -> anyhow::Result<Running> {
+    let Connected {
+        gateway,
+        server_events,
+    } = connected;
     tracing::debug!(program = %mpv.program.display(), "starting mpv");
     let (player, mut player_events) = MpvPlayer::start(mpv).await.context("starting mpv")?;
 

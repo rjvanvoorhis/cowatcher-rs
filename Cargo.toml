@@ -27,6 +27,7 @@ rustls = "0.23"
 sha2 = "0.11"
 eframe = "=0.37.0"
 rfd = "=0.18.0"
+dirs = "=7.0.0"
 domain = { path = "crates/domain" }
 app = { path = "crates/app" }
 protocol = { path = "crates/protocol" }

@@ -21,11 +21,15 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new(handle: UiHandle, actions: UnboundedSender<UiAction>) -> Self {
+    pub(crate) fn new(
+        handle: UiHandle,
+        actions: UnboundedSender<UiAction>,
+        form: SetupForm,
+    ) -> Self {
         App {
             handle,
             actions,
-            form: SetupForm::default(),
+            form,
             problems: Vec::new(),
             draft: String::new(),
             draft_error: None,
@@ -69,6 +73,15 @@ impl App {
                 Some(name) => ui.label(name.to_string_lossy()),
                 None => ui.weak("or drop a file here"),
             };
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Server");
+            ui.text_edit_singleline(&mut self.form.server);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Passphrase");
+            ui.add(egui::TextEdit::singleline(&mut self.form.passphrase).password(true));
         });
         if ui.button("Start").clicked() {
             match self.form.validate(Path::is_file) {

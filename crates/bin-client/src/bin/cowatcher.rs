@@ -4,6 +4,7 @@
 
 use adapter_player_mpv::MpvConfig;
 use adapter_ui_egui::UiHandle;
+use bin_client::settings;
 use bin_client::start::mpv_program;
 use bin_client::window;
 use std::fs::File;
@@ -38,6 +39,17 @@ fn main() -> anyhow::Result<()> {
     init_logging(exe_dir);
     tracing::info!("cowatcher starting");
 
+    let settings_path = settings::default_path();
+    if settings_path.is_none() {
+        tracing::warn!("no config folder; the server and passphrase won't be remembered");
+    }
+    let saved = settings_path.as_deref().and_then(|path| {
+        settings::load(path)
+            .inspect_err(|e| tracing::warn!("ignoring the saved settings: {e:#}"))
+            .ok()
+            .flatten()
+    });
+
     let mpv = MpvConfig {
         program: mpv_program(exe_dir),
         ..MpvConfig::default()
@@ -48,10 +60,10 @@ fn main() -> anyhow::Result<()> {
         .inspect_err(|e| tracing::error!("could not start the runtime: {e}"))?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let ui = UiHandle::new();
-    let controller = runtime.spawn(window::control(rx, ui.clone(), mpv));
+    let controller = runtime.spawn(window::control(rx, ui.clone(), mpv, settings_path));
 
     // Blocks until the window closes; `tx` is dropped on return, which ends `control`.
-    let result = adapter_ui_egui::run(ui, tx);
+    let result = adapter_ui_egui::run(ui, tx, settings::initial_form(saved));
     if let Err(e) = &result {
         tracing::error!("the window failed: {e}");
     }

@@ -18,11 +18,16 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Opens the window and runs it on this (the main) thread until it is closed.
+/// `form` is what the setup screen starts with.
 ///
 /// # Errors
 ///
 /// The window or its renderer could not start or failed.
-pub fn run(handle: UiHandle, actions: UnboundedSender<UiAction>) -> eframe::Result {
+pub fn run(
+    handle: UiHandle,
+    actions: UnboundedSender<UiAction>,
+    form: SetupForm,
+) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cowatcher")
@@ -34,6 +39,6 @@ pub fn run(handle: UiHandle, actions: UnboundedSender<UiAction>) -> eframe::Resu
         "Cowatcher",
         options,
         Some(handle.context()),
-        Box::new(move |_cc| Ok(Box::new(App::new(handle, actions)))),
+        Box::new(move |_cc| Ok(Box::new(App::new(handle, actions, form)))),
     )
 }

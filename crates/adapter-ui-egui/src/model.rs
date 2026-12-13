@@ -29,6 +29,10 @@ pub struct Start {
     /// The room to join; `None` creates a room.
     pub join: Option<RoomCode>,
     pub file: PathBuf,
+    /// Trimmed; starts with `ws://` or `wss://`.
+    pub server: String,
+    /// `None` when the field was empty.
+    pub passphrase: Option<String>,
 }
 
 /// The setup form as typed.
@@ -39,6 +43,10 @@ pub struct SetupForm {
     pub join: bool,
     pub code: String,
     pub file: Option<PathBuf>,
+    /// The server's address (`ws://` or `wss://`).
+    pub server: String,
+    /// Empty means the server has none.
+    pub passphrase: String,
 }
 
 /// One thing wrong with the setup form.
@@ -52,6 +60,8 @@ pub enum SetupProblem {
     NoFile,
     #[error("{} is not a file", .0.display())]
     NotAFile(PathBuf),
+    #[error("Server: enter an address starting with wss:// or ws://")]
+    Server,
 }
 
 impl SetupForm {
@@ -70,9 +80,12 @@ impl SetupForm {
     ///     join: true,
     ///     code: "k7q-2xm".into(),
     ///     file: Some(PathBuf::from("film.mkv")),
+    ///     server: "wss://example.ts.net/ws".into(),
+    ///     passphrase: String::new(),
     /// };
     /// let start = form.validate(|_| true).unwrap();
     /// assert_eq!(start.join.unwrap().as_str(), "K7Q2XM");
+    /// assert_eq!(start.passphrase, None);
     ///
     /// // Creating ignores the code.
     /// let create = SetupForm { join: false, ..form };
@@ -93,17 +106,27 @@ impl SetupForm {
     ///     SetupProblem::Name(_),
     ///     SetupProblem::Code(_),
     ///     SetupProblem::NoFile,
+    ///     SetupProblem::Server,
     /// ]));
     ///
     /// let form = SetupForm {
     ///     name: "Ana".into(),
     ///     file: Some(PathBuf::from("missing.mkv")),
+    ///     server: "ws://h/ws".into(),
     ///     ..SetupForm::default()
     /// };
     /// assert_eq!(
     ///     form.validate(|_| false).unwrap_err(),
     ///     vec![SetupProblem::NotAFile(PathBuf::from("missing.mkv"))],
     /// );
+    ///
+    /// let form = SetupForm {
+    ///     name: "Ana".into(),
+    ///     file: Some(PathBuf::from("film.mkv")),
+    ///     server: "https://x".into(),
+    ///     ..SetupForm::default()
+    /// };
+    /// assert_eq!(form.validate(|_| true).unwrap_err(), vec![SetupProblem::Server]);
     /// ```
     pub fn validate(&self, is_file: impl Fn(&Path) -> bool) -> Result<Start, Vec<SetupProblem>> {
         let mut problems = Vec::new();
@@ -128,8 +151,27 @@ impl SetupForm {
             }
             Some(path) => Some(path.clone()),
         };
-        match (name, file) {
-            (Some(name), Some(file)) if problems.is_empty() => Ok(Start { name, join, file }),
+        let server = self.server.trim();
+        let scheme_ok = |scheme: &str| {
+            server.len() > scheme.len()
+                && server.is_char_boundary(scheme.len())
+                && server[..scheme.len()].eq_ignore_ascii_case(scheme)
+        };
+        let server = if scheme_ok("ws://") || scheme_ok("wss://") {
+            Some(server.to_owned())
+        } else {
+            problems.push(SetupProblem::Server);
+            None
+        };
+        let passphrase = (!self.passphrase.is_empty()).then(|| self.passphrase.clone());
+        match (name, file, server) {
+            (Some(name), Some(file), Some(server)) if problems.is_empty() => Ok(Start {
+                name,
+                join,
+                file,
+                server,
+                passphrase,
+            }),
             _ => Err(problems),
         }
     }
@@ -351,6 +393,8 @@ mod tests {
             join: false,
             code: "garbage".into(),
             file: Some(PathBuf::from("f.mkv")),
+            server: "ws://h/ws".into(),
+            passphrase: String::new(),
         };
         let start = form.validate(|_| true).unwrap();
         assert_eq!(start.join, None);
@@ -365,6 +409,8 @@ mod tests {
             join: true,
             code: "k7q-2xm".into(),
             file: Some(PathBuf::from("f.mkv")),
+            server: "ws://h/ws".into(),
+            passphrase: String::new(),
         };
         let start = form.validate(|_| true).unwrap();
         assert_eq!(start.join, Some(RoomCode::parse("K7Q2XM").unwrap()));
@@ -383,6 +429,7 @@ mod tests {
                 SetupProblem::Name(MemberError::EmptyName),
                 SetupProblem::Code(RoomCodeError::WrongLength { found: 0 }),
                 SetupProblem::NoFile,
+                SetupProblem::Server,
             ]
         );
     }
@@ -392,6 +439,7 @@ mod tests {
         let form = SetupForm {
             name: "Ana".into(),
             file: Some(PathBuf::from("nope.mkv")),
+            server: "ws://h/ws".into(),
             ..SetupForm::default()
         };
         assert_eq!(
@@ -417,6 +465,51 @@ mod tests {
                 .to_string()
                 .starts_with("Room code: ")
         );
+        assert!(SetupProblem::Server.to_string().starts_with("Server: "));
+    }
+
+    fn form_with_server(server: &str) -> SetupForm {
+        SetupForm {
+            name: "Ana".into(),
+            file: Some(PathBuf::from("f.mkv")),
+            server: server.into(),
+            ..SetupForm::default()
+        }
+    }
+
+    #[test]
+    fn server_urls() {
+        let rows: [(&str, Option<&str>); 8] = [
+            ("wss://a.ts.net/ws", Some("wss://a.ts.net/ws")),
+            ("  ws://127.0.0.1:7878/ws  ", Some("ws://127.0.0.1:7878/ws")),
+            ("WSS://A/ws", Some("WSS://A/ws")),
+            ("", None),
+            ("   ", None),
+            ("wss://", None),
+            ("https://a.ts.net/ws", None),
+            ("a.ts.net", None),
+        ];
+        for (input, expected) in rows {
+            let result = form_with_server(input).validate(|_| true);
+            match expected {
+                Some(server) => assert_eq!(result.unwrap().server, server, "{input:?}"),
+                None => assert_eq!(result.unwrap_err(), vec![SetupProblem::Server], "{input:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn passphrase_is_kept_as_typed() {
+        let form = SetupForm {
+            passphrase: " pw ".into(),
+            ..form_with_server("ws://h/ws")
+        };
+        assert_eq!(
+            form.validate(|_| true).unwrap().passphrase.as_deref(),
+            Some(" pw ")
+        );
+        let form = form_with_server("ws://h/ws");
+        assert_eq!(form.validate(|_| true).unwrap().passphrase, None);
     }
 
     #[test]

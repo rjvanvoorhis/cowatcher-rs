@@ -3,12 +3,14 @@
 //! to the window.
 
 use crate::event_loop::{self, Ending};
-use crate::start::{
-    DEFAULT_PASSPHRASE, DEFAULT_SERVER, Mode, Running, start, title_for, wait_for_player_exit,
-};
+use crate::settings::{self, Settings};
+use crate::start::{Connected, Mode, Running, connect, enter, title_for, wait_for_player_exit};
 use adapter_player_mpv::MpvConfig;
 use adapter_ui_egui::{RoomScreen, Screen, Start, UiAction, UiHandle, notice_text};
-use app::client::session::{CreateRequest, JoinRequest};
+use app::client::session::{CreateRequest, JoinRequest, SessionError};
+use domain::ids::RoomCode;
+use domain::member::DisplayName;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -19,8 +21,7 @@ const TICK: Duration = Duration::from_secs(1);
 const INPUT_BUFFER: usize = 16;
 
 /// The room request for a start: join with the code, or create titled by the file's name.
-fn mode_for(start: Start) -> anyhow::Result<Mode> {
-    let Start { name, join, file } = start;
+fn mode_for(name: DisplayName, join: Option<RoomCode>, file: PathBuf) -> anyhow::Result<Mode> {
     match join {
         Some(code) => Ok(Mode::Join(JoinRequest { code, name, file })),
         None => Ok(Mode::Create(CreateRequest {
@@ -39,8 +40,54 @@ fn show_setup_error(ui: &UiHandle, error: &anyhow::Error) {
     });
 }
 
+/// Connects, then saves the server and passphrase to `settings_path` (if any).
+/// A failed save is only logged. Never log the settings: they hold the passphrase.
+async fn connect_and_remember(
+    server: String,
+    passphrase: Option<String>,
+    settings_path: Option<&Path>,
+) -> anyhow::Result<Connected> {
+    let connected = connect(&server, passphrase.as_deref()).await?;
+    if let Some(path) = settings_path {
+        let settings = Settings {
+            server,
+            passphrase: passphrase.unwrap_or_default(),
+        };
+        if let Err(e) = settings::save(path, &settings) {
+            tracing::warn!("could not save the settings: {e:#}");
+        }
+    }
+    Ok(connected)
+}
+
+/// What the ended screen says about how the session ended.
+fn ending_message(outcome: Result<Ending, SessionError>) -> String {
+    match outcome {
+        Ok(Ending::PlayerClosed) => {
+            tracing::info!("the player was closed; left the room");
+            "The player was closed, so you left the room.".to_owned()
+        }
+        Ok(Ending::Interrupted) => {
+            tracing::info!("left the room");
+            "You left the room.".to_owned()
+        }
+        Err(e) => {
+            tracing::warn!("the session ended: {e}");
+            format!("The session ended: {e}")
+        }
+    }
+}
+
 /// Drives sessions for the window until it closes (the action channel ends).
-pub async fn control(mut actions: mpsc::UnboundedReceiver<UiAction>, ui: UiHandle, mpv: MpvConfig) {
+///
+/// After a connection succeeds, the server and passphrase are saved to
+/// `settings_path` (if any); a failed save is only logged.
+pub async fn control(
+    mut actions: mpsc::UnboundedReceiver<UiAction>,
+    ui: UiHandle,
+    mpv: MpvConfig,
+    settings_path: Option<PathBuf>,
+) {
     loop {
         // 1. Wait for a start.
         let start_request = loop {
@@ -51,16 +98,30 @@ pub async fn control(mut actions: mpsc::UnboundedReceiver<UiAction>, ui: UiHandl
             }
         };
         // 2. Build the mode.
-        let mode = match mode_for(start_request) {
+        let Start {
+            name,
+            join,
+            file,
+            server,
+            passphrase,
+        } = start_request;
+        let mode = match mode_for(name, join, file) {
             Ok(mode) => mode,
             Err(e) => {
                 show_setup_error(&ui, &e);
                 continue;
             }
         };
-        // 3. Start.
-        let passphrase = DEFAULT_PASSPHRASE.filter(|p| !p.is_empty());
-        let mut running = match start(DEFAULT_SERVER, passphrase, &mpv, mode).await {
+        // 3. Connect, remember the connection, then start mpv and enter the room.
+        let connected =
+            match connect_and_remember(server, passphrase, settings_path.as_deref()).await {
+                Ok(connected) => connected,
+                Err(e) => {
+                    show_setup_error(&ui, &e);
+                    continue;
+                }
+            };
+        let mut running = match enter(connected, &mpv, mode).await {
             Ok(running) => running,
             Err(e) => {
                 show_setup_error(&ui, &e);
@@ -114,20 +175,7 @@ pub async fn control(mut actions: mpsc::UnboundedReceiver<UiAction>, ui: UiHandl
         )
         .await;
         // 5. End the session.
-        let message = match outcome {
-            Ok(Ending::PlayerClosed) => {
-                tracing::info!("the player was closed; left the room");
-                "The player was closed, so you left the room.".to_owned()
-            }
-            Ok(Ending::Interrupted) => {
-                tracing::info!("left the room");
-                "You left the room.".to_owned()
-            }
-            Err(e) => {
-                tracing::warn!("the session ended: {e}");
-                format!("The session ended: {e}")
-            }
-        };
+        let message = ending_message(outcome);
         let Running {
             session,
             mut player_events,
@@ -145,22 +193,25 @@ pub async fn control(mut actions: mpsc::UnboundedReceiver<UiAction>, ui: UiHandl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::ids::RoomCode;
     use domain::media::MediaTitle;
-    use domain::member::DisplayName;
-    use std::path::PathBuf;
 
     fn start(join: Option<&str>) -> Start {
         Start {
             name: DisplayName::parse("Ana").unwrap(),
             join: join.map(|code| RoomCode::parse(code).unwrap()),
             file: PathBuf::from("/m/My Film.mkv"),
+            server: "ws://h/ws".into(),
+            passphrase: None,
         }
+    }
+
+    fn mode(start: Start) -> anyhow::Result<Mode> {
+        mode_for(start.name, start.join, start.file)
     }
 
     #[test]
     fn a_create_titles_the_room_by_the_file_stem() {
-        let Mode::Create(request) = mode_for(start(None)).unwrap() else {
+        let Mode::Create(request) = mode(start(None)).unwrap() else {
             panic!("expected Create");
         };
         assert_eq!(request.title, MediaTitle::parse("My Film").unwrap());
@@ -169,7 +220,7 @@ mod tests {
 
     #[test]
     fn a_join_keeps_the_code() {
-        let Mode::Join(request) = mode_for(start(Some("k7q-2xm"))).unwrap() else {
+        let Mode::Join(request) = mode(start(Some("k7q-2xm"))).unwrap() else {
             panic!("expected Join");
         };
         assert_eq!(request.code.as_str(), "K7Q2XM");

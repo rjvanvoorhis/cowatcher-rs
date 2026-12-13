@@ -424,3 +424,33 @@ Tests:
   compiling `setup_ui` is enough.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 77k
+  tokens, 19 tool uses, about 7 minutes. It loaded only `rust-idioms`,
+  not `testing-patterns` or `ports-and-adapters`. The tests still follow
+  the plan's list.
+- **Verification (Opus):** read the whole diff against steps 1–7.
+  - Only the listed files changed. There is no new `#[allow]` or
+    `#[expect]`.
+  - The passphrase is never logged. `connect_and_remember` logs only the
+    save error.
+  - The settings are saved after `connect` and before `enter`, and a
+    failed save only warns.
+  - `start` still does connect and enter for the terminal mode.
+    `main.rs` is untouched.
+- **Deviations, accepted:**
+  - **Two private helpers in `window.rs`:** `connect_and_remember` and
+    `ending_message`. Without them, `control` hit clippy's
+    `too_many_lines`. Behavior is unchanged.
+  - **The scheme check:** it guards the char boundary and compares with
+    `eq_ignore_ascii_case`. That is equivalent to the plan's lowercase
+    check and can't panic on non-ASCII input.
+  - **`Cargo.lock`:** `redox_users` was also added. `dirs-sys` needs it
+    only on Redox, and the plan's list missed it. `os_pipe`'s dependency
+    now resolves to `windows-sys 0.101.0`, which was already in the lock.
+    Both are cargo's own resolution, and no package version changed.
+- **Checks (re-run here):**
+  - `scripts/check.sh` passes 4/4, with 434 tests.
+  - `scripts/check-windows.sh` passes clippy, build and dlls.
+- **Not checked:** the window by hand (the field layout, and that the
+  settings are remembered across restarts) against a real server.

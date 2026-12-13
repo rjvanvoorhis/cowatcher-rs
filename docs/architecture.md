@@ -8,7 +8,8 @@ its mpv player adapter on Linux and Windows (plan 008, plan 013), a command-line
 and its media fingerprint adapter (plan 010) exist, the server can
 require a passphrase (plan 011), members can chat (plan 012), the client
 reconnects on its own (plans 015-017: seats held through a drop, the client
-rejoins by itself), and there is a first window (plan 020); the
+rejoins by itself), and there is a first window (plan 020) that asks for the server
+and passphrase and remembers them (plan 021); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -79,7 +80,8 @@ and a first window. Next, in order (each a `/write-plan` -> `/implement-plan` ro
    Item 7 is [done].
 8. **Chat-first rooms and sharing** [next] (user decisions, 2026-12-13;
    see Decisions). In order:
-   - The window asks for the server URL and passphrase and remembers them.
+   - The window asks for the server URL and passphrase and remembers them
+     **[done] (plan 021)**: `settings.json` in `dirs::config_dir()/cowatcher`.
    - The wire and server: `create_room` without media, an `add_media`
      message, and the `AddMedia` use case (host only). No version bump,
      since the server is not deployed yet.
@@ -339,7 +341,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (the window: setup, room, members, chat, playback; a driving adapter; `UiHandle` + `UiAction` + `Screen`) | client | [done] first version (plan 020) |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
-| `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [done]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
+| `bin-client` (a library, `bin_client`: start-up, event loop, clock, build-time defaults, the window's settings file, shared by its binaries; `cowatcher-client` (terminal) [done], `cowatcher` (window) [done]; the terminal binary: `--server` / `COWATCHER_SERVER`, default `ws://127.0.0.1:7878/ws`; `--name` / `COWATCHER_NAME`; `--file`; `--join CODE`; repeatable `--mpv-arg`; mpv: the one next to the executable if present, else `PATH`) | client | [done] (command line; Linux and Windows); rides out drops |
 | `bin-e2e` (test-only: no code, only `tests/` that wire the real server and client adapters in-process) | both | [done] two clients, one server |
 
 The in-memory `RoomRepository` (`app::testing::InMemoryRooms`) is wired in
@@ -911,7 +913,9 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   is no more exposed than when baked into the `.exe`. Reading and writing
   the file is the composition root's job (`bin-client`), not a port: only
   the window uses it, and nothing needs to fake it. The terminal mode
-  keeps its flags.
+  keeps its flags. Plan 021: saved after `hello` succeeds and before the
+  room is created or joined, so a wrong room code still remembers a good
+  server; `0600` on Unix; an unreadable file is ignored with a warning.
 - **Security stays TLS plus one shared passphrase, with no accounts**
   (user decision, 2026-12-13, confirming open question 9). Funnel's TLS
   encrypts everything between each client and the server. The server
