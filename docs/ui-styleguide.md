@@ -138,11 +138,21 @@ A Discord-style field is a fill with no edge. Here, fields also get a 1px
 fails the 3:1 rule for telling a control apart. The edge brightens to
 `accent` when the field has focus.
 
-Each status color has a soft partner for tinted backgrounds (`success_soft`,
-`warning_soft`, `danger_soft`, `info_soft`). Each is its status color at 16%
-alpha, premultiplied over `bg_chat`. The status color stays readable on its
-own soft fill, so banners and badges need no separate text color. Add them
-to the contrast table when they are first used.
+Each status color has a soft partner for tinted backgrounds, its status color
+at 16% over `bg_chat`, rounded per channel:
+
+| Token | Value | Use | Contrast |
+|---|---|---|---|
+| `success_soft` | `#2f4440` | Tinted background | text on it: 7.5–7.9:1; status glyph ≥4.0:1 |
+| `warning_soft` | `#484034` | Tinted background | text on it: 7.5–7.9:1; status glyph ≥4.0:1 |
+| `danger_soft` | `#4b393d` | Tinted background | text on it: 7.5–7.9:1; status glyph ≥4.0:1 |
+| `info_soft` | `#344351` | Tinted background | text on it: 7.5–7.9:1; status glyph ≥4.0:1 |
+
+The status color on its own soft fill measures success 4.39, warning 4.75,
+danger 4.03, info 4.56, so success and danger fail 4.5:1 as text (even 10%
+alpha leaves danger at 4.41). The rule: **text on a soft fill is `text`**, the
+**glyph** carries the status color (3:1 non-text rule), and soft fills are
+used only on `bg_chat`.
 
 ### Type
 
@@ -155,8 +165,13 @@ them), and loaded with `include_bytes!`.
 - **Weights are separate families:** egui picks a weight by font family, not
   by a weight property. So `Inter-SemiBold` is registered as
   `FontFamily::Name("strong")`.
-- **Fallbacks:** keep egui's bundled emoji fonts as fallbacks in both
-  families, so emoji in chat still render.
+- **Fallbacks:** egui 0.37 bundles no emoji font by default (its
+  `monochrome_emoji_fonts` feature is off). Inter goes in front of egui's
+  default proportional list, which stays as the fallback in both families,
+  and emoji come from eframe's system-font fallback (`system_fonts`,
+  `system_font_fallback`). In the example, the emoji line renders
+  🍿 👋 🎬 in colour through the system-font
+  fallback on Linux (GNOME, Wayland). Windows is not checked yet.
 - **Offline:** like the book converter, the app makes no network request
   for a font and renders the same offline.
 
@@ -343,7 +358,7 @@ no text, so:
   `ui.painter()` and allocate no response, so AccessKit doesn't see it.
 - **Meaningful:** the glyph is a control's only content. Use
   `widgets::icon_button(ui, Glyph::Copy, "Copy room code")`. It sets
-  `response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled,
+  `response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled,
   label))` **and** `on_hover_text(label)`. An icon-only button without both
   is unusable with a screen reader and a mystery to a mouse user.
 
@@ -355,16 +370,17 @@ Components live in two places, split by whether they encode a convention:
 
 - **`widgets.rs`:** anything that encodes a rule that must not be
   re-decided per screen. That is `primary_button`, `secondary_button`,
-  `ghost_button`, `danger_button`, `icon_button`, `field` (label + input
-  + error), `segmented`, `avatar`, `presence_dot`, `badge`,
-  `section_label`, `banner`, `toast`, `empty_state`, and
-  `message_group`.
+  `ghost_button`, `danger_button`, `icon_button`, `danger_icon_button`,
+  `busy_button`, `field` (label + input + error), `segmented`, `avatar`,
+  `presence_dot`, `badge`, `section_label`, `banner`, `toast`,
+  `empty_state`, and `message_group`.
 - **Inline in `app.rs`:** layout with no decisions in it, such as which
   panel holds what. Wrapping that in functions adds indirection without
   preventing a mistake.
 
 Every widget takes `&Palette` (or reads it from the `Ui`) and returns its
-`egui::Response`, so callers can chain `.clicked()`.
+`egui::Response`, so callers can chain `.clicked()`. The one exception is
+`presence_dot`, which paints onto the avatar's rect and returns nothing.
 
 ### Screen layout: the room
 
@@ -447,10 +463,12 @@ field in `danger` `Small` text, never in a list at the bottom. Today's
 | Widget | Look | Use |
 |---|---|---|
 | `primary_button` | `accent_solid` fill, `on_solid` text | The one affirmative action |
-| `secondary_button` | `bg_input` fill, `text` | Default |
+| `secondary_button` | `bg_input` fill, 1px `border_control` edge, `text` | Default |
 | `ghost_button` | No fill until hover (`bg_hover`), `text_muted` | In-row and tertiary actions |
 | `danger_button` | Outlined: `danger` text, 1px `danger` edge; filled `danger_solid` only while hovered | Destructive: Leave, Stop sharing |
+| `busy_button` | The primary look, disabled, with a spinner; its label is not faded (4.5:1) | The control that started a request |
 | `icon_button` | 32×32, no fill until hover, glyph in `text_muted` → `text` on hover | An action its glyph carries alone |
+| `danger_icon_button` | `icon_button` look, glyph `text_muted` → `danger` on hover | Leave |
 
 Rules:
 - **At most one `primary_button` per screen.** Two primaries means neither
@@ -501,6 +519,9 @@ choices. It is not tabs: it sets a value, it doesn't switch views.
   Each is a mid-saturation hue that carries `on_solid` at ≥4.5:1, measured
   when they're added. The color is picked by a stable hash of the
   **display name** (FNV-1a over its UTF-8 bytes, modulo 8).
+- **The 8 colors**, each measured with `on_solid` on it: `#c0392b` 5.44,
+  `#b85a14` 4.66, `#8a6d00` 4.92, `#2e7d4f` 5.05, `#13756f` 5.52,
+  `#2f6db5` 5.28, `#6a4fc9` 5.87, `#b03a7a` 5.63.
 - **Not by member id:** ids are minted per room, so the same person would
   change color from one evening to the next. Don't use `std`'s
   `DefaultHasher`, which isn't stable across Rust releases.
@@ -805,7 +826,7 @@ checked by eye in the example.
 
 ## 11. Migration status
 
-**Not started.** The window from plan 020 predates this guide (see §9).
+**Step 1 done (plan 022).** The window from plan 020 predates this guide (see §9).
 The foundation goes first, so that Roadmap item 8's new screens (a room
 without media, sharing, the player opened and closed) are built on it
 rather than restyled later:

@@ -333,6 +333,28 @@ pub fn clock_text(at: Millis) -> String {
     }
 }
 
+/// Which of the 8 avatar colors a display name gets: FNV-1a (32-bit) over
+/// its UTF-8 bytes, modulo 8. Stable across runs and Rust releases (not
+/// `DefaultHasher`), and keyed on the name, not the member id, so a person
+/// keeps their color from one room to the next.
+///
+/// ```
+/// use adapter_ui_egui::avatar_slot;
+///
+/// assert_eq!(avatar_slot("Ana"), 5);
+/// assert_eq!(avatar_slot("Bo"), 6);
+/// assert_eq!(avatar_slot("Zoë"), 4);
+/// assert_eq!(avatar_slot(""), 5);
+/// ```
+#[must_use]
+pub fn avatar_slot(name: &str) -> usize {
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    // 8 divides 256, so the low byte mod 8 is the hash mod 8: no cast.
+    usize::from(hash.to_le_bytes()[0] % 8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

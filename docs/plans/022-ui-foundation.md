@@ -780,3 +780,71 @@ status: append "; theme, glyphs, and widgets per
   new surfaces. Step 2 does both together.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 2 round-trips. The first
+  run used about 108k tokens, 21 tool uses and 4 minutes. The follow-up
+  used about 114k tokens cumulative, 4 tool uses and 1 minute.
+- **Verification (Opus):** read the whole diff against steps 1–8.
+  - Only the listed files changed. `app.rs`, `handle.rs`, `run` and
+    `Cargo.lock` are untouched.
+  - The only new `#[expect]`s are the two the plan asked for
+    (`cast_possible_truncation` in `margin`, `cast_precision_loss` in
+    `segmented`).
+- **Visual check:** a temporary copy of the example scrolled the page
+  and saved each view with `Context::request_screenshot`, 7 pages at
+  1000×800, scale 1. The copy was deleted afterwards. Contrast was
+  measured from the pixels: each region's most common color as the
+  fill, and the farthest pixel from it as the ink.
+  - **Matches the guide:**
+    - Primary label 5.82:1, secondary 8.62, ghost 6.56, danger 5.15.
+    - Field caps label 6.56, field error 5.15, field edge 3.64.
+    - Segmented: selected 9.46, unselected 5.58.
+    - Text on a soft fill 7.48–7.92. Status glyphs on a soft fill:
+      success 4.39, danger 4.03, warning 4.75.
+  - **Emoji line:** 🍿 👋 🎬 render in color through the system-font
+    fallback (Linux, GNOME, Wayland). Windows is not checked.
+  - **Glyphs:** all 14 read at Md and Lg. `Crown` and `Offline` were
+    muddy at Sm and were fixed in round 2 (below).
+- **Round 2 (verifier-found; the plan or the first run got these wrong):**
+  - **Primary and busy buttons had a grey ring.** With `edge: None` they
+    kept the theme's `border_control` stroke. Now the edge is none,
+    with the focus stroke when active. Secondary keeps its edge on
+    purpose: `bg_input` alone is 1.2:1 on `bg_chat`. The guide's table
+    now says so.
+  - **Segments were each outlined.** Now no edge, and the focus stroke
+    when active.
+  - **The `busy_button` label was 3.66:1** because of egui's disabled
+    fade. It now sets `disabled_alpha = 1.0` in its own scope and
+    measures 5.82:1. Other disabled buttons keep the fade (2.82–3.66,
+    which WCAG exempts).
+  - **Badges were 40 px tall.**
+    - The first attempt set `interact_size.y` inside `ui.horizontal`,
+      which is too late. The verifier moved it before the row by hand
+      (a one-line move), and the badges are now 24 px.
+  - **`Crown`:** the body's bottom moved from y=18 to y=16.5.
+  - **`Offline`:** two arcs (r 5.5 and 11) instead of three.
+  - **Docs:** a `danger_icon_button` row in the Buttons table, the
+    Fallbacks bullet records the emoji result, and two long lines are
+    rewrapped.
+- **Deviations, accepted:**
+  - **`swatches` is `[_; 28]`, not 27.** The guide's §2 table has 24
+    base tokens, not 23, so the plan miscounted.
+  - **`styled_button` also styles `noninteractive`.** Without it a
+    disabled button shows egui's grey look.
+  - **The segment width subtracts the track's inner margin.** Without
+    it the last segment overflows.
+  - **The example is split into helper fns** for `too_many_lines`, and
+    uses `CentralPanel::show`, since `show_inside` is deprecated in 0.37.
+- **Not a defect:** the spinner sometimes shows as a dot. egui's arc
+  length is 240°·sin(t), so some frames catch it near zero.
+- **Checks (re-run here after round 2):**
+  - `scripts/check.sh` passes 4/4, with 435 tests.
+  - `scripts/check-windows.sh` passes clippy, build and dlls.
+  - The `avatar_slot` doctest passes.
+  - The asset hashes match.
+  - The literal grep prints nothing.
+  - The protected files are unchanged.
+- **Lesson for plans:** a plan that specifies widget looks should give
+  every stroke, not "the theme's stays". Two of the round-2 defects
+  (the rings and the outlined segments) came from `edge: None`
+  inheriting the field edge.

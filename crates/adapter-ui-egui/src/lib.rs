@@ -1,16 +1,21 @@
 //! The Cowatcher client window (egui/eframe): a driving adapter. The window
 //! sends [`UiAction`]s over a channel; the session side publishes a
 //! [`Screen`] snapshot through a [`UiHandle`]. The model is pure and tested;
-//! rendering is checked by hand.
+//! rendering is checked by hand. Its look is `theme`, `icon`, and
+//! `widgets`, per `docs/ui-styleguide.md`; `examples/styleguide.rs` draws
+//! them all.
 
 mod app;
 mod handle;
+pub mod icon;
 mod model;
+pub mod theme;
+pub mod widgets;
 
 pub use handle::UiHandle;
 pub use model::{
-    ChatLine, MemberRow, RoomScreen, Screen, SetupForm, SetupProblem, Start, UiAction, clock_text,
-    notice_text,
+    ChatLine, MemberRow, RoomScreen, Screen, SetupForm, SetupProblem, Start, UiAction, avatar_slot,
+    clock_text, notice_text,
 };
 
 use app::App;
