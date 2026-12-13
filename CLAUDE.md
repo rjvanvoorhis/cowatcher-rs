@@ -108,6 +108,13 @@ executes it, and the strong model verifies and fills in the plan's routing
 log). Use this workflow for features over ~150 lines or spanning several
 files; for small edits or debugging an unknown cause, work directly.
 
+**Before changing anything in `adapter-ui-egui`, read `docs/ui-styleguide.md`.**
+It is the window's visual contract: tokens, glyphs, components, and the
+status vocabulary that maps a condition (connection, presence, file match)
+to a fixed tone, glyph, and label. `theme.rs` is the only place colors and
+sizes may appear, and the `styleguide` example draws every token and
+component, so anything added to the theme or widgets belongs there too.
+
 ## Conventions (details in the skills)
 
 - **Parse, don't validate.** Domain types enforce invariants in constructors;
