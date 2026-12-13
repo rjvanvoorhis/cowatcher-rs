@@ -25,6 +25,29 @@ User-stated context that drives the client and hosting decisions:
 - **Media:** one user shares the exact file with the other, so copies are
   byte-identical.
 
+## Roadmap
+
+Plans 001–005 are done: the full server side, plus the client's pure sync
+logic. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+
+1. **Client `app` layer** [next]: ports `SessionGateway`, `MediaPlayer`,
+   `MediaFingerprinter`, and a local clock; client use cases (clock-offset
+   estimation, applying room updates to a `RoomView`, handling player
+   events through the `EchoFilter`, periodic drift correction, playback
+   requests); in-memory fakes. Settles the client event-loop shape.
+2. **`adapter-ws-client`:** implements `SessionGateway`; a
+   two-clients-one-server test against the real server.
+3. **`adapter-player-mpv`:** a Unix socket first, then the Windows named
+   pipe. Check IPC commands and events against a live mpv (installed on the
+   dev machine).
+4. **A minimal command-line `bin-client` on Linux**
+   (`cowatcher-client --join CODE --file PATH`), to test real sync over the
+   NZ link before any GUI.
+5. **`adapter-fingerprint`, a server passphrase (needed before
+   deployment), and chat.**
+6. **`adapter-ui-egui`, Windows packaging (zip with `mpv.exe`), and
+   deployment** to the Proxmox LXC behind Tailscale Funnel.
+
 ## Behaviors
 
 | Side | Area | Use cases |
