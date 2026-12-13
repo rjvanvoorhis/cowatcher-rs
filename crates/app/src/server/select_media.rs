@@ -55,11 +55,11 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("A")?, Millis(90_000))?;
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// JoinRoom::new(&rooms, ids, &events)
-    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, ())
+    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, domain::ids::LinkId(2), ())
     ///     .await?;
     ///
     /// let revision = SelectMedia::new(&rooms, &events)
@@ -100,11 +100,11 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> SelectMedia<R, E> {
     /// let ids = Arc::new(SequentialIds::new());
     /// let events = RecordingEvents::new();
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// JoinRoom::new(&rooms, ids, &events)
-    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, ())
+    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, domain::ids::LinkId(2), ())
     ///     .await?;
     /// let before = events.deliveries().len();
     /// let result = SelectMedia::new(&rooms, &events).execute(&code, MemberId(2), None).await;
@@ -168,6 +168,7 @@ mod tests {
                     host_name: DisplayName::parse("Ana").unwrap(),
                     media: vec![item],
                 },
+                domain::ids::LinkId(1),
                 (),
             )
             .await

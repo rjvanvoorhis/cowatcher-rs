@@ -127,6 +127,116 @@ impl fmt::Display for MemberId {
     }
 }
 
+/// Identifies one connection's hold on a member's seat. The adapter mints one
+/// per connection (from a counter); `domain` and use cases never mint them.
+///
+/// # Examples
+///
+/// ```
+/// use domain::ids::LinkId;
+///
+/// assert_eq!(LinkId(3).to_string(), "3");
+/// assert!(LinkId(1) < LinkId(2));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LinkId(pub u64);
+
+impl fmt::Display for LinkId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Why a string isn't a valid reconnect token.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TokenError {
+    #[error("reconnect token is empty")]
+    Empty,
+    #[error("reconnect token contains {0:?}; only visible ASCII is allowed")]
+    InvalidChar(char),
+    #[error("reconnect token has {len} characters; the maximum is {max}")]
+    TooLong { len: usize, max: usize },
+}
+
+/// Proof of identity for rejoining a room: opaque, trimmed, non-empty, visible
+/// ASCII, at most [`ReconnectToken::MAX_CHARS`] characters.
+///
+/// Tokens are minted by the server's `IdGenerator` and only compared, never
+/// generated, here. `Debug` is redacted so a token never reaches logs.
+///
+/// # Examples
+///
+/// ```
+/// use domain::ids::ReconnectToken;
+///
+/// let token = ReconnectToken::parse(" abc123 ")?;
+/// assert_eq!(token.as_str(), "abc123");
+/// assert_eq!(format!("{token:?}"), "ReconnectToken(..)");
+/// # Ok::<(), domain::ids::TokenError>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ReconnectToken(String);
+
+impl ReconnectToken {
+    /// The longest allowed token, in characters.
+    pub const MAX_CHARS: usize = 64;
+
+    /// Trims `input` and checks it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::ReconnectToken;
+    ///
+    /// assert!(ReconnectToken::parse(&"a".repeat(64)).is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Empty`], [`TokenError::InvalidChar`], and
+    /// [`TokenError::TooLong`], checked in that order:
+    ///
+    /// ```
+    /// use domain::ids::{ReconnectToken, TokenError};
+    ///
+    /// assert_eq!(ReconnectToken::parse(" "), Err(TokenError::Empty));
+    /// assert_eq!(ReconnectToken::parse("a b"), Err(TokenError::InvalidChar(' ')));
+    /// assert_eq!(
+    ///     ReconnectToken::parse(&"a".repeat(65)),
+    ///     Err(TokenError::TooLong { len: 65, max: 64 }),
+    /// );
+    /// ```
+    pub fn parse(input: &str) -> Result<Self, TokenError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(TokenError::Empty);
+        }
+        if let Some(bad) = trimmed.chars().find(|c| !c.is_ascii_graphic()) {
+            return Err(TokenError::InvalidChar(bad));
+        }
+        let len = trimmed.chars().count();
+        if len > Self::MAX_CHARS {
+            return Err(TokenError::TooLong {
+                len,
+                max: Self::MAX_CHARS,
+            });
+        }
+        Ok(ReconnectToken(trimmed.to_owned()))
+    }
+
+    /// The token text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ReconnectToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReconnectToken(..)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

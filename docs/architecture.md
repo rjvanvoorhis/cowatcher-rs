@@ -60,8 +60,8 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    The Windows build itself is done (plans 013, 014):
    `scripts/check-windows.sh` builds the client on Linux or Windows; the zip
    is still to do.
-7. **Reconnecting** (open question 6, answered; see Decisions). Plan 015:
-   domain (seats with a reconnect token and connected/disconnected
+7. **Reconnecting** (open question 6, answered; see Decisions). Plan 015
+   [done]: domain (seats with a reconnect token and connected/disconnected
    presence, auto-pause, grace expiry) and the server use cases. Plan 016:
    protocol v2 on both sides (rejoin, leave, presence broadcasts) and the
    server adapter's wiring (disconnect on drop, the expiry timer, an idle
@@ -71,7 +71,7 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
 
 | Side | Area | Use cases |
 |---|---|---|
-| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [done] |
+| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [done], `DisconnectMember` [done], `RejoinRoom` [done], `ExpireMember` [done] (the last three are wired in plan 016) |
 | Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done) |
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [done] (any member; broadcast to every member, the sender included) |
@@ -96,7 +96,10 @@ Shared by server and client (`domain` has no notion of which side it runs on).
 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `I`, `O`, `0`, `1`); `parse` drops dashes
 and whitespace and uppercases; `from_alphabet_indices` builds one infallibly
 from positions (what id generators use). `MemberId(u64)`. Both minted outside
-`domain` by the `IdGenerator` port.
+`domain` by the `IdGenerator` port. `LinkId(u64)`: one connection's hold on a
+seat; the adapter mints one per connection. `ReconnectToken`: opaque, trimmed
+visible ASCII, at most 64 characters, `Debug` redacted (prints
+`ReconnectToken(..)`), minted by `IdGenerator`.
 
 **Member** [done]: `domain::member`. `DisplayName` (trimmed, non-empty, no
 control characters, at most 32 chars); `Member { id, name }` is plain data.
@@ -128,15 +131,27 @@ reached; already paused is a no-op), `seek(to)` (`PastEnd` past the duration;
 keeps paused/playing). A failed transition leaves the state unchanged.
 Playback rate is fixed at 1.0 for now (see Open questions).
 
-**Room** [done]: `domain::room`. Code, `host: MemberId`, members in join
-order (never empty, at most `MAX_MEMBERS` = 16), available media in the order
+**Room** [done]: `domain::room`. Code, `host: MemberId`, seats in join
+order (a seat is member, reconnect token, and link; presence is `Connected |
+Disconnected { since }`; never empty, at most `MAX_MEMBERS` = 16), available media in the order
 added (unique fingerprints, at most `MAX_MEDIA_ITEMS` = 100), `active:
 Option<ActiveMedia>` (`{ fingerprint, playback: PlaybackState }`, always one of
 the room's items), a `ChatHistory`, and a `Revision`.
-- `create(code, host, media)`: the host is the only member; nothing active.
-- `admit`, `remove_member` (returns `Departure::Left | HostPassed { to } |
+- `create(code, host, token, link, media)`: the host is the only member;
+  nothing active.
+- `admit(member, token, link)`, `remove_member` (returns `Departure::Left | HostPassed { to } |
   LastMember`; host passes to the longest-present member; for the last member
   the room is left unchanged and the caller closes it).
+- `disconnect(id, link, now)`: only acts if `link` still holds the seat
+  (`Disconnect::Stale` otherwise). Marks the member disconnected (one
+  revision bump); if the room was playing it also pauses at `now` (a second
+  bump), reported as `Disconnected { revision, paused }`.
+  `rejoin(id, &token, link)`: `WrongToken` on mismatch; a disconnected
+  member reconnects (one bump, `Reconnected`), a still-connected seat moves to
+  `link` (`TookOver`, no bump). `expire(id, now)`: due when `now` is at least
+  `RECONNECT_GRACE` (120 000 ms) after the drop (`Expiry::NotDue |
+  Removed(Departure)`); a due expiry is exactly `remove_member`. A
+  disconnected member counts toward `MAX_MEMBERS` and can be host.
 - `add_media` and `select_media` are host only. Selecting an item starts it
   paused at 0; selecting the already-active item changes nothing; `None`
   clears it.
@@ -234,7 +249,8 @@ capped at `CHAT_HISTORY_CAPACITY`.
 
 Server (`app::server::ports`):
 - `IdGenerator` [done]: sync; `room_code()` (may collide; `CreateRoom`
-  retries up to 8 times) and `member_id()`.
+  retries up to 8 times), `member_id()`, and `reconnect_token()` (random and
+  unguessable in production).
 - `RoomRepository` [done]: `insert(room)` (`CodeTaken`) and `update(code, f)`,
   where `f: FnOnce(&mut Room) -> (T, AfterUpdate)` runs atomically and
   `AfterUpdate::Delete` removes the room in the same step. There is no
@@ -244,7 +260,8 @@ Server (`app::server::ports`):
   closure (see Decisions). `Subscriber` is an associated type opaque to
   `app`; the WebSocket adapter's `Broadcaster` uses a bounded
   `mpsc::Sender<ServerMessage>`. `RoomEvent` is `MemberJoined { member,
-  revision } | MemberLeft { member, host, revision } | PlaybackChanged {
+  revision } | MemberLeft { member, host, revision } | MemberDisconnected { member,
+  revision } | MemberReconnected { member, revision } | PlaybackChanged {
   active, revision } | ChatPosted { message }` (chat carries no revision).
 - `ServerClock` [done]: sync `now() -> ServerInstant`, read inside `update`
   closures. Fake: `app::testing::ManualClock`; production: `MonotonicClock`
@@ -282,7 +299,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | Crate | Side | Status |
 |---|---|---|
 | `domain` | both | [done] (rooms, members, media, chat, playback, clock offset, client drift, echo, and room view) |
-| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
+| `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `DisconnectMember`, `RejoinRoom`, `ExpireMember`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection, playback intents, and chat |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
@@ -420,6 +437,19 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
     room, broadcast when it changes).
   - **A deliberate exit is an explicit `leave_room`**, so quitting leaves
     at once rather than holding the seat and pausing the room.
+- **Seats are held by links** (plan 015).
+  - A member's seat is held by one link (`LinkId`, one connection). A client
+    can notice a dead link and rejoin before the server notices; the rejoin
+    moves the seat to the new link (took over). When the old connection
+    finally closes, its `disconnect` is stale and a no-op.
+  - Link ids come from the caller (the adapter, from a counter), like `now`.
+  - The reconnect token is fixed for the whole membership (a rejoin does not
+    rotate it) and compared with plain `==`: it is a per-member random value
+    behind the server passphrase.
+  - A took-over rejoin publishes nothing and bumps nothing; only the
+    subscription moves.
+  - Until plan 016, the adapter's `event_message` drops the two new events
+    (nothing publishes them yet).
 - **Chat keeps the last 500 messages in memory** (user decision), with
   sequence numbers that keep counting after old ones drop off.
 - **`RoomRepository::update` takes a closure** that returns its result plus

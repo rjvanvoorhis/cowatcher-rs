@@ -55,7 +55,9 @@ impl RoomEvents for Broadcaster {
     }
 
     fn publish(&self, code: &RoomCode, event: &RoomEvent) {
-        let message = event_message(event);
+        let Some(message) = event_message(event) else {
+            return;
+        };
         let mut rooms = lock(&self.rooms);
         let Some(members) = rooms.get_mut(code) else {
             return;
@@ -106,7 +108,7 @@ mod tests {
         broadcaster.subscribe(&code(), MemberId(3), tx3);
         broadcaster.unsubscribe(&code(), MemberId(2));
         broadcaster.publish(&code(), &event());
-        let expected = event_message(&event());
+        let expected = event_message(&event()).unwrap();
         assert_eq!(rx1.try_recv(), Ok(expected.clone()));
         assert_eq!(rx3.try_recv(), Ok(expected));
         assert_eq!(rx2.try_recv(), Err(TryRecvError::Disconnected));
@@ -123,7 +125,7 @@ mod tests {
         // The queue is now full; this publish drops the member.
         broadcaster.publish(&code(), &event());
         for _ in 0..EVENT_BUFFER {
-            assert_eq!(rx.try_recv(), Ok(event_message(&event())));
+            assert_eq!(rx.try_recv(), Ok(event_message(&event()).unwrap()));
         }
         assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
     }

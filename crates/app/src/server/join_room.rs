@@ -3,7 +3,7 @@
 use super::ports::{
     AfterUpdate, IdGenerator, RepositoryError, RoomEvent, RoomEvents, RoomRepository,
 };
-use domain::ids::{MemberId, RoomCode};
+use domain::ids::{LinkId, MemberId, ReconnectToken, RoomCode};
 use domain::member::{DisplayName, Member};
 use domain::room::{Room, RoomError};
 
@@ -14,10 +14,12 @@ pub struct JoinRoomRequest {
     pub name: DisplayName,
 }
 
-/// The room as it is after the join, and the joiner's member id.
+/// The room as it is after the join, the joiner's member id, and their
+/// reconnect token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinedRoom {
     pub member: MemberId,
+    pub token: ReconnectToken,
     pub room: Room,
 }
 
@@ -44,7 +46,8 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     }
 
     /// Admits a new member to the room `request.code`, tells the existing
-    /// members, and subscribes the newcomer through `subscriber`. The
+    /// members, and subscribes the newcomer through `subscriber`; `link` holds
+    /// the new seat. The
     /// newcomer is not sent its own join.
     ///
     /// # Examples
@@ -54,7 +57,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     /// use app::server::join_room::{JoinRoom, JoinRoomRequest};
     /// use app::server::ports::RoomEvent;
     /// use app::testing::{Delivery, InMemoryRooms, RecordingEvents, SequentialIds};
-    /// use domain::ids::MemberId;
+    /// use domain::ids::{LinkId, MemberId};
     /// use domain::member::{DisplayName, Member};
     /// use domain::room::Revision;
     /// use std::sync::Arc;
@@ -65,14 +68,15 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     /// let ids = Arc::new(SequentialIds::new());
     /// let events = RecordingEvents::new();
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// let bo = DisplayName::parse("Bo")?;
     /// let joined = JoinRoom::new(&rooms, ids, &events)
-    ///     .execute(JoinRoomRequest { code: code.clone(), name: bo.clone() }, ())
+    ///     .execute(JoinRoomRequest { code: code.clone(), name: bo.clone() }, LinkId(2), ())
     ///     .await?;
     /// assert_eq!(joined.member, MemberId(2));
+    /// assert_eq!(joined.token.as_str(), "token-2");
     /// assert_eq!(joined.room.members().len(), 2);
     /// assert_eq!(joined.room.revision(), Revision(1));
     /// assert_eq!(events.subscribers(&code), vec![MemberId(1), MemberId(2)]);
@@ -100,7 +104,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     /// use app::server::join_room::{JoinRoom, JoinRoomError, JoinRoomRequest};
     /// use app::server::ports::RepositoryError;
     /// use app::testing::{InMemoryRooms, RecordingEvents, SequentialIds};
-    /// use domain::ids::RoomCode;
+    /// use domain::ids::{LinkId, RoomCode};
     /// use domain::member::DisplayName;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
@@ -109,7 +113,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     /// let events = RecordingEvents::new();
     /// let code = RoomCode::parse("K7Q2XM")?;
     /// let result = JoinRoom::new(&rooms, SequentialIds::new(), &events)
-    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, ())
+    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, LinkId(2), ())
     ///     .await;
     /// assert_eq!(result, Err(JoinRoomError::Repository(RepositoryError::NotFound(code))));
     /// # Ok(()) }
@@ -117,6 +121,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
     pub async fn execute(
         &self,
         request: JoinRoomRequest,
+        link: LinkId,
         subscriber: E::Subscriber,
     ) -> Result<JoinedRoom, JoinRoomError> {
         let member = Member {
@@ -124,27 +129,31 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Join
             name: request.name,
         };
         let id = member.id;
+        let token = self.ids.reconnect_token();
         let code = request.code;
         let outcome = self
             .rooms
-            .update(&code, |room| match room.admit(member.clone()) {
-                Ok(()) => {
-                    // Publish first: the joiner must not receive its own join.
-                    self.events.publish(
-                        &code,
-                        &RoomEvent::MemberJoined {
-                            member,
-                            revision: room.revision(),
-                        },
-                    );
-                    self.events.subscribe(&code, id, subscriber);
-                    (Ok(room.clone()), AfterUpdate::Keep)
+            .update(&code, |room| {
+                match room.admit(member.clone(), token.clone(), link) {
+                    Ok(()) => {
+                        // Publish first: the joiner must not receive its own join.
+                        self.events.publish(
+                            &code,
+                            &RoomEvent::MemberJoined {
+                                member,
+                                revision: room.revision(),
+                            },
+                        );
+                        self.events.subscribe(&code, id, subscriber);
+                        (Ok(room.clone()), AfterUpdate::Keep)
+                    }
+                    Err(e) => (Err(e), AfterUpdate::Keep),
                 }
-                Err(e) => (Err(e), AfterUpdate::Keep),
             })
             .await?;
         Ok(JoinedRoom {
             member: id,
+            token,
             room: outcome?,
         })
     }
@@ -155,6 +164,7 @@ mod tests {
     use super::*;
     use crate::server::create_room::{CreateRoom, CreateRoomRequest};
     use crate::testing::{InMemoryRooms, RecordingEvents, SequentialIds};
+    use domain::ids::LinkId;
     use domain::room::MAX_MEMBERS;
     use std::sync::Arc;
 
@@ -169,6 +179,7 @@ mod tests {
                     host_name: DisplayName::parse("Ana").unwrap(),
                     media: vec![],
                 },
+                LinkId(1),
                 (),
             )
             .await
@@ -179,14 +190,14 @@ mod tests {
             code: code.clone(),
             name: DisplayName::parse("Bo").unwrap(),
         };
-        for _ in 1..MAX_MEMBERS {
-            join.execute(request(), ()).await.unwrap();
+        for n in 2..=(MAX_MEMBERS as u64) {
+            join.execute(request(), LinkId(n), ()).await.unwrap();
         }
         let deliveries = events.deliveries().len();
         let subscribers = events.subscribers(&code);
         assert_eq!(subscribers.len(), MAX_MEMBERS);
 
-        let result = join.execute(request(), ()).await;
+        let result = join.execute(request(), LinkId(100), ()).await;
         assert_eq!(
             result,
             Err(JoinRoomError::Room(RoomError::RoomFull {

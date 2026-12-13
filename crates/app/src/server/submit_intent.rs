@@ -65,11 +65,11 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
     /// let fp = MediaFingerprint::parse("a")?;
     /// let item = MediaItem::new(fp.clone(), MediaTitle::parse("A")?, Millis(90_000))?;
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// JoinRoom::new(&rooms, ids, &events)
-    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, ())
+    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, domain::ids::LinkId(2), ())
     ///     .await?;
     /// SelectMedia::new(&rooms, &events).execute(&code, created.host, Some(fp)).await?;
     ///
@@ -111,7 +111,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Subm
     /// let events = RecordingEvents::new();
     /// let clock = ManualClock::new(ServerInstant(0));
     /// let created = CreateRoom::new(&rooms, SequentialIds::new(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let result = SubmitIntent::new(&rooms, &clock, &events)
     ///     .execute(created.room.code(), created.host, PlaybackIntent::Play)
@@ -174,6 +174,7 @@ mod tests {
                     host_name: DisplayName::parse("Ana").unwrap(),
                     media: vec![item],
                 },
+                domain::ids::LinkId(1),
                 (),
             )
             .await
@@ -185,6 +186,7 @@ mod tests {
                     code: code.clone(),
                     name: DisplayName::parse("Bo").unwrap(),
                 },
+                domain::ids::LinkId(2),
                 (),
             )
             .await

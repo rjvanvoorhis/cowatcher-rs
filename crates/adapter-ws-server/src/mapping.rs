@@ -35,9 +35,9 @@ fn member_to_dto(member: &Member) -> MemberDto {
     }
 }
 
-/// The wire message that tells a member about `event`.
-pub fn event_message(event: &RoomEvent) -> ServerMessage {
-    match event {
+/// The wire message that tells a member about `event`, if it has one.
+pub fn event_message(event: &RoomEvent) -> Option<ServerMessage> {
+    Some(match event {
         RoomEvent::MemberJoined { member, revision } => ServerMessage::MemberJoined {
             revision: revision.0,
             member: member_to_dto(member),
@@ -58,7 +58,11 @@ pub fn event_message(event: &RoomEvent) -> ServerMessage {
         RoomEvent::ChatPosted { message } => ServerMessage::ChatPosted {
             message: chat_to_dto(message),
         },
-    }
+        // not on the wire until protocol v2 (plan 016); nothing publishes it yet
+        RoomEvent::MemberDisconnected { .. } | RoomEvent::MemberReconnected { .. } => {
+            return None;
+        }
+    })
 }
 
 fn chat_to_dto(m: &ChatMessage) -> ChatMessageDto {
@@ -89,7 +93,7 @@ pub fn snapshot(room: &Room) -> RoomSnapshot {
         code: room.code().to_string(),
         host: room.host().0,
         revision: room.revision().0,
-        members: room.members().iter().map(member_to_dto).collect(),
+        members: room.members().map(member_to_dto).collect(),
         media: room.media().iter().map(media_to_dto).collect(),
         active: room.active().map(active_to_dto),
         chat: room.chat().messages().map(chat_to_dto).collect(),

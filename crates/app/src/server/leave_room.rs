@@ -44,7 +44,7 @@ impl<R: RoomRepository + Sync, E: RoomEvents + Sync> LeaveRoom<R, E> {
     /// let rooms = InMemoryRooms::new();
     /// let events = RecordingEvents::new();
     /// let created = CreateRoom::new(&rooms, SequentialIds::new(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let departure = LeaveRoom::new(&rooms, &events)
     ///     .execute(created.room.code(), created.host)
@@ -128,6 +128,7 @@ mod tests {
                     host_name: DisplayName::parse("Ana").unwrap(),
                     media: vec![],
                 },
+                domain::ids::LinkId(1),
                 (),
             )
             .await
@@ -176,6 +177,7 @@ mod tests {
                     code: code.clone(),
                     name: DisplayName::parse("Bo").unwrap(),
                 },
+                domain::ids::LinkId(2),
                 (),
             )
             .await

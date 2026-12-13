@@ -60,11 +60,11 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Send
     /// let events = RecordingEvents::new();
     /// let clock = ManualClock::new(ServerInstant(50_000));
     /// let created = CreateRoom::new(&rooms, ids.clone(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let code = created.room.code().clone();
     /// JoinRoom::new(&rooms, ids, &events)
-    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, ())
+    ///     .execute(JoinRoomRequest { code: code.clone(), name: DisplayName::parse("Bo")? }, domain::ids::LinkId(2), ())
     ///     .await?;
     ///
     /// let revision = SendChat::new(&rooms, &clock, &events)
@@ -106,7 +106,7 @@ impl<R: RoomRepository + Sync, C: ServerClock + Sync, E: RoomEvents + Sync> Send
     /// let events = RecordingEvents::new();
     /// let clock = ManualClock::new(ServerInstant(0));
     /// let created = CreateRoom::new(&rooms, SequentialIds::new(), &events)
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![] }, domain::ids::LinkId(1), ())
     ///     .await?;
     /// let before = events.deliveries().len();
     /// let result = SendChat::new(&rooms, &clock, &events)

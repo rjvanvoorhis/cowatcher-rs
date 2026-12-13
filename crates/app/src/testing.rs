@@ -10,7 +10,7 @@ pub use client::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, Manua
 use crate::server::ports::{
     AfterUpdate, IdGenerator, RepositoryError, RoomEvent, RoomEvents, RoomRepository, ServerClock,
 };
-use domain::ids::{MemberId, RoomCode};
+use domain::ids::{MemberId, ReconnectToken, RoomCode};
 use domain::room::Room;
 use domain::time::{Millis, ServerInstant};
 use std::collections::{HashMap, VecDeque};
@@ -123,7 +123,8 @@ impl RoomRepository for InMemoryRooms {
     }
 }
 
-/// Predictable ids: member ids count up from 1; room codes come from a queue
+/// Predictable ids: member ids count up from 1; reconnect tokens are
+/// `token-1`, `token-2`, ...; room codes come from a queue
 /// given to [`SequentialIds::with_codes`] first, then count up from `AAAAAA`.
 ///
 /// # Examples
@@ -138,10 +139,12 @@ impl RoomRepository for InMemoryRooms {
 /// assert_eq!(ids.member_id(), MemberId(2));
 /// assert_eq!(ids.room_code().as_str(), "AAAAAA");
 /// assert_eq!(ids.room_code().as_str(), "AAAAAB");
+/// assert_eq!(ids.reconnect_token().as_str(), "token-1");
 /// ```
 #[derive(Debug, Default)]
 pub struct SequentialIds {
     members: AtomicU64,
+    tokens: AtomicU64,
     codes: Mutex<VecDeque<RoomCode>>,
     next_code: AtomicU64,
 }
@@ -193,6 +196,12 @@ impl IdGenerator for SequentialIds {
 
     fn member_id(&self) -> MemberId {
         MemberId(self.members.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    #[expect(clippy::expect_used, reason = "token-<n> is always a valid token")]
+    fn reconnect_token(&self) -> ReconnectToken {
+        let n = self.tokens.fetch_add(1, Ordering::Relaxed) + 1;
+        ReconnectToken::parse(&format!("token-{n}")).expect("token-<n> is always a valid token")
     }
 }
 
@@ -272,7 +281,7 @@ struct Recorded {
 /// ```
 /// use app::server::ports::{RoomEvent, RoomEvents};
 /// use app::testing::{Delivery, RecordingEvents};
-/// use domain::ids::{MemberId, RoomCode};
+/// use domain::ids::{MemberId, ReconnectToken, RoomCode};
 /// use domain::room::Revision;
 ///
 /// let events = RecordingEvents::new();

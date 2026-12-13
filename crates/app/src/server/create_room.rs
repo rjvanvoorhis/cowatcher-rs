@@ -1,7 +1,7 @@
 //! Use case: create a room with the caller as host.
 
 use super::ports::{AfterUpdate, IdGenerator, RepositoryError, RoomEvents, RoomRepository};
-use domain::ids::MemberId;
+use domain::ids::{LinkId, MemberId, ReconnectToken};
 use domain::media::MediaItem;
 use domain::member::{DisplayName, Member};
 use domain::room::{Room, RoomError};
@@ -16,10 +16,11 @@ pub struct CreateRoomRequest {
     pub media: Vec<MediaItem>,
 }
 
-/// The new room and the host's member id.
+/// The new room, the host's member id, and the host's reconnect token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedRoom {
     pub host: MemberId,
+    pub token: ReconnectToken,
     pub room: Room,
 }
 
@@ -48,15 +49,15 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Crea
     }
 
     /// Creates a room hosted by a new member, retrying with a fresh code when
-    /// one is taken. The host is subscribed to the room's events through
-    /// `subscriber`.
+    /// one is taken. The host holds the seat through `link` and is subscribed to
+    /// the room's events through `subscriber`.
     ///
     /// # Examples
     ///
     /// ```
     /// use app::server::create_room::{CreateRoom, CreateRoomRequest};
     /// use app::testing::{InMemoryRooms, RecordingEvents, SequentialIds};
-    /// use domain::ids::MemberId;
+    /// use domain::ids::{LinkId, MemberId, ReconnectToken};
     /// use domain::member::DisplayName;
     /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
     /// use domain::time::Millis;
@@ -72,10 +73,11 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Crea
     ///     Millis(5_400_000),
     /// )?;
     /// let created = use_case
-    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, ())
+    ///     .execute(CreateRoomRequest { host_name: DisplayName::parse("Ana")?, media: vec![item] }, LinkId(1), ())
     ///     .await?;
     /// assert_eq!(created.room.code().as_str(), "AAAAAA");
     /// assert_eq!(created.host, MemberId(1));
+    /// assert_eq!(created.token.as_str(), "token-1");
     /// assert_eq!(rooms.len(), 1);
     /// assert_eq!(events.subscribers(created.room.code()), vec![MemberId(1)]);
     /// assert_eq!(events.deliveries(), vec![]);
@@ -91,6 +93,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Crea
     /// ```
     /// use app::server::create_room::{CreateRoom, CreateRoomError, CreateRoomRequest};
     /// use app::testing::{InMemoryRooms, RecordingEvents, SequentialIds};
+    /// use domain::ids::LinkId;
     /// use domain::member::DisplayName;
     /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
     /// use domain::room::RoomError;
@@ -106,7 +109,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Crea
     ///     .execute(CreateRoomRequest {
     ///         host_name: DisplayName::parse("Ana")?,
     ///         media: vec![item.clone(), item.clone()],
-    ///     }, ())
+    ///     }, LinkId(1), ())
     ///     .await;
     /// assert_eq!(
     ///     result,
@@ -118,16 +121,24 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Crea
     pub async fn execute(
         &self,
         request: CreateRoomRequest,
+        link: LinkId,
         subscriber: E::Subscriber,
     ) -> Result<CreatedRoom, CreateRoomError> {
         let host = Member {
             id: self.ids.member_id(),
             name: request.host_name,
         };
+        let token = self.ids.reconnect_token();
         let mut created_code = None;
         for _ in 0..MAX_CODE_ATTEMPTS {
             let code = self.ids.room_code();
-            let room = Room::create(code.clone(), host.clone(), request.media.clone())?;
+            let room = Room::create(
+                code.clone(),
+                host.clone(),
+                token.clone(),
+                link,
+                request.media.clone(),
+            )?;
             match self.rooms.insert(room).await {
                 Ok(()) => {
                     created_code = Some(code);
@@ -151,6 +162,7 @@ impl<R: RoomRepository + Sync, I: IdGenerator + Sync, E: RoomEvents + Sync> Crea
             .await?;
         Ok(CreatedRoom {
             host: host.id,
+            token,
             room,
         })
     }
@@ -185,7 +197,14 @@ mod tests {
             id: MemberId(99),
             name: DisplayName::parse("Zed").unwrap(),
         };
-        Room::create(RoomCode::parse(code).unwrap(), host, vec![]).unwrap()
+        Room::create(
+            RoomCode::parse(code).unwrap(),
+            host,
+            ReconnectToken::parse("zed").unwrap(),
+            LinkId(99),
+            vec![],
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -194,7 +213,7 @@ mod tests {
         rooms.insert(existing("AAAAAA")).await.unwrap();
         let events = RecordingEvents::new();
         let created = CreateRoom::new(&rooms, SequentialIds::new(), &events)
-            .execute(request(vec![]), ())
+            .execute(request(vec![]), LinkId(1), ())
             .await
             .unwrap();
         assert_eq!(created.room.code().as_str(), "AAAAAB");
@@ -211,7 +230,7 @@ mod tests {
         let ids = SequentialIds::with_codes(vec![code; 8]);
         let events = RecordingEvents::new();
         let result = CreateRoom::new(&rooms, ids, &events)
-            .execute(request(vec![]), ())
+            .execute(request(vec![]), LinkId(1), ())
             .await;
         assert_eq!(result, Err(CreateRoomError::NoFreeCode { attempts: 8 }));
         assert_eq!(rooms.len(), 1);
@@ -226,7 +245,7 @@ mod tests {
         let rooms = InMemoryRooms::new();
         let events = RecordingEvents::new();
         let result = CreateRoom::new(&rooms, SequentialIds::new(), &events)
-            .execute(request(vec![item("a"), item("a")]), ())
+            .execute(request(vec![item("a"), item("a")]), LinkId(1), ())
             .await;
         assert!(matches!(
             result,

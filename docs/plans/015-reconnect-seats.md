@@ -497,3 +497,26 @@ and Git Bash, so use long timeouts (about 3 minutes).
   This plan should change no existing behavior.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 183k
+  tokens, 41 tool uses, about 19 minutes.
+- **Verification (Opus):** read the domain methods, the three new use
+  cases, the adapter and id-generator diffs, and the architecture.md
+  changes against the plan.
+  - Everything matches: the link check makes a stale disconnect a no-op;
+    the auto-pause gives a second revision; the expiry boundary is `>=`
+    grace; publish happens before subscribe on a reconnect; a took-over
+    rejoin is silent.
+  - The only `#[expect]`s are the two the plan allowed. There is no
+    `#[allow]`.
+  - Nothing outside "Files to touch" changed.
+- **Deviations, accepted:**
+  - `#[must_use]` was dropped on `Room::members()` (`double_must_use` on
+    the `impl Iterator` return).
+  - `post_chat` looks up the seat directly (a disjoint borrow with
+    `chat`).
+  - Doctests in the other use cases write `domain::ids::LinkId` in full.
+  - `ExpireMember` reads the clock just before `update` rather than inside
+    it. This is harmless with a monotonic clock, so it was not sent back.
+- **Checks (re-run here):** `scripts/check.sh` passes 4/4, with 358 tests
+  (up from 323).

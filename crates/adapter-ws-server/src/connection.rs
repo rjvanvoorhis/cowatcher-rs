@@ -11,7 +11,7 @@ use app::server::send_chat::SendChatError;
 use app::server::submit_intent::SubmitIntentError;
 use axum::extract::ws::{Message, WebSocket};
 use domain::chat::ChatText;
-use domain::ids::{MemberId, RoomCode};
+use domain::ids::{LinkId, MemberId, RoomCode};
 use domain::media::MediaFingerprint;
 use domain::member::DisplayName;
 use domain::playback::PlaybackIntent;
@@ -19,6 +19,7 @@ use domain::room::{Departure, Revision, RoomError};
 use domain::time::Millis;
 use protocol::{ClientMessage, ErrorCode, MediaItemDto, PROTOCOL_VERSION, ServerMessage};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +294,7 @@ async fn create<R, I, C>(
     request_id: u64,
     display_name: &str,
     media: &[MediaItemDto],
+    link: LinkId,
     tx: mpsc::Sender<ServerMessage>,
 ) -> Step
 where
@@ -309,7 +311,7 @@ where
             );
         }
     };
-    match handlers.create_room.execute(request, tx).await {
+    match handlers.create_room.execute(request, link, tx).await {
         Ok(created) => Step::reply(
             ServerMessage::RoomCreated {
                 request_id,
@@ -344,6 +346,7 @@ async fn join<R, I, C>(
     request_id: u64,
     code: &str,
     display_name: &str,
+    link: LinkId,
     tx: mpsc::Sender<ServerMessage>,
 ) -> Step
 where
@@ -367,7 +370,7 @@ where
             );
         }
     };
-    match handlers.join_room.execute(request, tx).await {
+    match handlers.join_room.execute(request, link, tx).await {
         Ok(joined) => Step::reply(
             ServerMessage::RoomJoined {
                 request_id,
@@ -537,6 +540,7 @@ async fn handle_message<R, I, C>(
     handlers: &Handlers<R, I, C>,
     passphrase: Option<&Passphrase>,
     state: &ConnState,
+    link: LinkId,
     events: &mut Option<mpsc::Receiver<ServerMessage>>,
     message: &ClientMessage,
 ) -> Step
@@ -564,7 +568,7 @@ where
             media,
         } => {
             let (tx, rx) = mpsc::channel(EVENT_BUFFER);
-            let step = create(handlers, request_id, display_name, media, tx).await;
+            let step = create(handlers, request_id, display_name, media, link, tx).await;
             if matches!(step.next, ConnState::InRoom { .. }) {
                 *events = Some(rx);
             }
@@ -576,7 +580,7 @@ where
             display_name,
         } => {
             let (tx, rx) = mpsc::channel(EVENT_BUFFER);
-            let step = join(handlers, request_id, code, display_name, tx).await;
+            let step = join(handlers, request_id, code, display_name, link, tx).await;
             if matches!(step.next, ConnState::InRoom { .. }) {
                 *events = Some(rx);
             }
@@ -633,12 +637,16 @@ async fn send(socket: &mut WebSocket, message: &ServerMessage) -> bool {
     }
 }
 
+/// Mints a [`LinkId`] per connection.
+static NEXT_LINK: AtomicU64 = AtomicU64::new(0);
+
 pub async fn run<R, I, C>(mut socket: WebSocket, shared: Arc<Shared<R, I, C>>)
 where
     R: RoomRepository + Send + Sync + 'static,
     I: IdGenerator + Send + Sync + 'static,
     C: ServerClock + Send + Sync + 'static,
 {
+    let link = LinkId(NEXT_LINK.fetch_add(1, Ordering::Relaxed) + 1);
     let mut state = ConnState::AwaitingHello;
     let mut events: Option<mpsc::Receiver<ServerMessage>> = None;
     loop {
@@ -681,6 +689,7 @@ where
                         &shared.handlers,
                         shared.passphrase.as_ref(),
                         &state,
+                        link,
                         &mut events,
                         &message,
                     )

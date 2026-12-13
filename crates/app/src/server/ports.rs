@@ -1,19 +1,21 @@
 //! Port traits the server-side use cases depend on.
 
 use domain::chat::ChatMessage;
-use domain::ids::{MemberId, RoomCode};
+use domain::ids::{MemberId, ReconnectToken, RoomCode};
 use domain::member::Member;
 use domain::room::{ActiveMedia, Revision, Room};
 use domain::time::ServerInstant;
 use std::future::Future;
 use std::sync::Arc;
 
-/// Mints room codes and member ids. Randomness lives behind this port.
+/// Mints room codes, member ids, and reconnect tokens. Randomness lives behind this port.
 pub trait IdGenerator {
     /// A fresh room code; may collide with an existing room's.
     fn room_code(&self) -> RoomCode;
     /// A fresh member id.
     fn member_id(&self) -> MemberId;
+    /// A fresh random token; unguessable in production.
+    fn reconnect_token(&self) -> ReconnectToken;
 }
 
 impl<P: IdGenerator + Sync> IdGenerator for &P {
@@ -23,6 +25,9 @@ impl<P: IdGenerator + Sync> IdGenerator for &P {
     fn member_id(&self) -> MemberId {
         (**self).member_id()
     }
+    fn reconnect_token(&self) -> ReconnectToken {
+        (**self).reconnect_token()
+    }
 }
 
 impl<P: IdGenerator + Send + Sync> IdGenerator for Arc<P> {
@@ -31,6 +36,9 @@ impl<P: IdGenerator + Send + Sync> IdGenerator for Arc<P> {
     }
     fn member_id(&self) -> MemberId {
         (**self).member_id()
+    }
+    fn reconnect_token(&self) -> ReconnectToken {
+        (**self).reconnect_token()
     }
 }
 
@@ -131,6 +139,16 @@ pub enum RoomEvent {
     MemberLeft {
         member: MemberId,
         host: MemberId,
+        revision: Revision,
+    },
+    /// A member's connection dropped; they keep their seat for `RECONNECT_GRACE`.
+    MemberDisconnected {
+        member: MemberId,
+        revision: Revision,
+    },
+    /// A disconnected member is back.
+    MemberReconnected {
+        member: MemberId,
         revision: Revision,
     },
     /// The active item or its playback changed; `active` is the new value.
