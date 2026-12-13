@@ -5,7 +5,7 @@ use domain::chat::ChatMessage;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::Member;
 use domain::playback::Phase;
-use domain::room::{ActiveMedia, Room};
+use domain::room::{ActiveMedia, Presence, Room};
 use domain::time::Millis;
 use protocol::{
     ActiveMediaDto, ChatMessageDto, MediaItemDto, MemberDto, PlaybackDto, RoomSnapshot,
@@ -35,9 +35,9 @@ fn member_to_dto(member: &Member) -> MemberDto {
     }
 }
 
-/// The wire message that tells a member about `event`, if it has one.
-pub fn event_message(event: &RoomEvent) -> Option<ServerMessage> {
-    Some(match event {
+/// The wire message that tells a member about `event`.
+pub fn event_message(event: &RoomEvent) -> ServerMessage {
+    match event {
         RoomEvent::MemberJoined { member, revision } => ServerMessage::MemberJoined {
             revision: revision.0,
             member: member_to_dto(member),
@@ -58,11 +58,15 @@ pub fn event_message(event: &RoomEvent) -> Option<ServerMessage> {
         RoomEvent::ChatPosted { message } => ServerMessage::ChatPosted {
             message: chat_to_dto(message),
         },
-        // not on the wire until protocol v2 (plan 016); nothing publishes it yet
-        RoomEvent::MemberDisconnected { .. } | RoomEvent::MemberReconnected { .. } => {
-            return None;
-        }
-    })
+        RoomEvent::MemberDisconnected { member, revision } => ServerMessage::MemberDisconnected {
+            revision: revision.0,
+            member_id: member.0,
+        },
+        RoomEvent::MemberReconnected { member, revision } => ServerMessage::MemberReconnected {
+            revision: revision.0,
+            member_id: member.0,
+        },
+    }
 }
 
 fn chat_to_dto(m: &ChatMessage) -> ChatMessageDto {
@@ -94,6 +98,11 @@ pub fn snapshot(room: &Room) -> RoomSnapshot {
         host: room.host().0,
         revision: room.revision().0,
         members: room.members().map(member_to_dto).collect(),
+        disconnected: room
+            .members()
+            .filter(|m| matches!(room.presence(m.id), Some(Presence::Disconnected { .. })))
+            .map(|m| m.id.0)
+            .collect(),
         media: room.media().iter().map(media_to_dto).collect(),
         active: room.active().map(active_to_dto),
         chat: room.chat().messages().map(chat_to_dto).collect(),

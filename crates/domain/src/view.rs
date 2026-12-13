@@ -25,6 +25,8 @@ pub struct RoomViewParts {
     pub revision: Revision,
     /// Members in join order.
     pub members: Vec<Member>,
+    /// Members whose connection is down, in join order.
+    pub disconnected: Vec<MemberId>,
     /// Available media.
     pub media: Vec<MediaItem>,
     /// The active item, if any.
@@ -52,6 +54,20 @@ pub enum RoomUpdate {
         /// The revision this produced.
         revision: Revision,
     },
+    /// A member's connection dropped; the server holds their seat.
+    MemberDisconnected {
+        /// Who dropped.
+        member: MemberId,
+        /// The revision this produced.
+        revision: Revision,
+    },
+    /// A member with a held seat reconnected.
+    MemberReconnected {
+        /// Who came back.
+        member: MemberId,
+        /// The revision this produced.
+        revision: Revision,
+    },
     /// The active item or its playback state changed.
     PlaybackChanged {
         /// The new active item, or none.
@@ -66,6 +82,8 @@ impl RoomUpdate {
         match self {
             RoomUpdate::MemberJoined { revision, .. }
             | RoomUpdate::MemberLeft { revision, .. }
+            | RoomUpdate::MemberDisconnected { revision, .. }
+            | RoomUpdate::MemberReconnected { revision, .. }
             | RoomUpdate::PlaybackChanged { revision, .. } => *revision,
         }
     }
@@ -120,6 +138,7 @@ pub enum ViewError {
 ///     host: MemberId(1),
 ///     revision: Revision(0),
 ///     members: vec![ana],
+///     disconnected: vec![],
 ///     media: vec![],
 ///     active: None,
 ///     chat: vec![],
@@ -132,6 +151,14 @@ pub enum ViewError {
 /// assert_eq!(view.revision(), Revision(1));
 /// // The same update again is stale.
 /// assert_eq!(view.apply(update)?, Applied::Stale);
+///
+/// // A dropped member keeps their seat, marked disconnected, until they return.
+/// let drop = RoomUpdate::MemberDisconnected { member: MemberId(2), revision: Revision(2) };
+/// assert_eq!(view.apply(drop)?, Applied::Applied);
+/// assert!(!view.is_connected(MemberId(2)));
+/// let back = RoomUpdate::MemberReconnected { member: MemberId(2), revision: Revision(3) };
+/// assert_eq!(view.apply(back)?, Applied::Applied);
+/// assert!(view.is_connected(MemberId(2)));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +168,7 @@ pub struct RoomView {
     host: MemberId,
     revision: Revision,
     members: Vec<Member>,
+    disconnected: Vec<MemberId>,
     media: Vec<MediaItem>,
     active: Option<ActiveMedia>,
     chat: Vec<ChatMessage>,
@@ -166,7 +194,8 @@ impl RoomView {
     ///
     /// # Errors
     ///
-    /// [`ViewError::NotAMember`] if `me` or `host` isn't in `members`, and
+    /// [`ViewError::NotAMember`] if `me`, `host` or a disconnected id isn't in
+    /// `members`, and
     /// [`ViewError::UnknownMedia`] if the active item isn't one of `media`:
     ///
     /// ```
@@ -182,6 +211,7 @@ impl RoomView {
     ///     host: MemberId(1),
     ///     revision: Revision(0),
     ///     members: vec![ana],
+    ///     disconnected: vec![],
     ///     media: vec![],
     ///     active: None,
     ///     chat: vec![],
@@ -197,6 +227,9 @@ impl RoomView {
         if !is_member(parts.host) {
             return Err(ViewError::NotAMember(parts.host));
         }
+        if let Some(id) = parts.disconnected.iter().find(|id| !is_member(**id)) {
+            return Err(ViewError::NotAMember(*id));
+        }
         check_active(&parts.media, parts.active.as_ref())?;
         let mut chat = parts.chat;
         trim_chat(&mut chat);
@@ -206,6 +239,7 @@ impl RoomView {
             host: parts.host,
             revision: parts.revision,
             members: parts.members,
+            disconnected: parts.disconnected,
             media: parts.media,
             active: parts.active,
             chat,
@@ -237,6 +271,7 @@ impl RoomView {
     ///     host: MemberId(1),
     ///     revision: Revision(1),
     ///     members: vec![ana],
+    ///     disconnected: vec![],
     ///     media: vec![],
     ///     active: None,
     ///     chat: vec![],
@@ -279,7 +314,22 @@ impl RoomView {
                     return Err(ViewError::NotAMember(host));
                 }
                 self.members.retain(|m| m.id != member);
+                self.disconnected.retain(|id| *id != member);
                 self.host = host;
+            }
+            RoomUpdate::MemberDisconnected { member, .. } => {
+                if !self.is_member(member) {
+                    return Err(ViewError::NotAMember(member));
+                }
+                if !self.disconnected.contains(&member) {
+                    self.disconnected.push(member);
+                }
+            }
+            RoomUpdate::MemberReconnected { member, .. } => {
+                if !self.is_member(member) {
+                    return Err(ViewError::NotAMember(member));
+                }
+                self.disconnected.retain(|id| *id != member);
             }
             RoomUpdate::PlaybackChanged { active, .. } => {
                 check_active(&self.media, active.as_ref())?;
@@ -312,6 +362,7 @@ impl RoomView {
     ///     host: MemberId(1),
     ///     revision: Revision(3),
     ///     members: vec![ana],
+    ///     disconnected: vec![],
     ///     media: vec![],
     ///     active: None,
     ///     chat: vec![],
@@ -378,6 +429,46 @@ impl RoomView {
         &self.members
     }
 
+    /// Members whose connection is down, in join order of disconnection.
+    #[must_use]
+    pub fn disconnected(&self) -> &[MemberId] {
+        &self.disconnected
+    }
+
+    /// Whether `id` is a member whose connection is up; `false` for
+    /// non-members.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::room::Revision;
+    /// use domain::view::{RoomView, RoomViewParts};
+    ///
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let bo = Member { id: MemberId(2), name: DisplayName::parse("Bo")? };
+    /// let view = RoomView::new(RoomViewParts {
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(1),
+    ///     host: MemberId(1),
+    ///     revision: Revision(0),
+    ///     members: vec![ana, bo],
+    ///     disconnected: vec![MemberId(2)],
+    ///     media: vec![],
+    ///     active: None,
+    ///     chat: vec![],
+    /// })?;
+    /// assert!(view.is_connected(MemberId(1)));
+    /// assert!(!view.is_connected(MemberId(2)));
+    /// assert!(!view.is_connected(MemberId(9)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn is_connected(&self, id: MemberId) -> bool {
+        self.is_member(id) && !self.disconnected.contains(&id)
+    }
+
     /// Available media.
     #[must_use]
     pub fn media(&self) -> &[MediaItem] {
@@ -436,6 +527,7 @@ mod tests {
             host: MemberId(1),
             revision: Revision(5),
             members: vec![member(1, "Ana"), member(2, "Bo")],
+            disconnected: vec![],
             media: vec![item("fp1")],
             active: None,
             chat: vec![],
@@ -517,6 +609,44 @@ mod tests {
         };
         assert_eq!(view.apply(update), Err(ViewError::NotAMember(MemberId(1))));
         assert_eq!(view, before);
+    }
+
+    #[test]
+    fn new_with_unknown_disconnected_id() {
+        let mut p = parts();
+        p.disconnected = vec![MemberId(9)];
+        assert_eq!(RoomView::new(p), Err(ViewError::NotAMember(MemberId(9))));
+    }
+
+    #[test]
+    fn disconnect_of_a_non_member() {
+        let mut view = RoomView::new(parts()).unwrap();
+        let before = view.clone();
+        let update = RoomUpdate::MemberDisconnected {
+            member: MemberId(9),
+            revision: Revision(6),
+        };
+        assert_eq!(view.apply(update), Err(ViewError::NotAMember(MemberId(9))));
+        assert_eq!(view, before);
+        assert_eq!(view.revision(), Revision(5));
+    }
+
+    #[test]
+    fn leaving_clears_a_disconnected_member() {
+        let mut view = RoomView::new(parts()).unwrap();
+        let drop = RoomUpdate::MemberDisconnected {
+            member: MemberId(1),
+            revision: Revision(6),
+        };
+        assert_eq!(view.apply(drop), Ok(Applied::Applied));
+        assert_eq!(view.disconnected(), &[MemberId(1)]);
+        let left = RoomUpdate::MemberLeft {
+            member: MemberId(1),
+            host: MemberId(2),
+            revision: Revision(7),
+        };
+        assert_eq!(view.apply(left), Ok(Applied::Applied));
+        assert_eq!(view.disconnected(), &[]);
     }
 
     #[test]

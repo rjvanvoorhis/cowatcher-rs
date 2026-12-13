@@ -128,6 +128,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// let item = MediaItem::new(film.clone(), MediaTitle::parse("Film")?, Millis(5_400_000))?;
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let gateway = Arc::new(FakeGateway::new(Ok(RoomViewParts {
+    ///     disconnected: vec![],
     ///     code: RoomCode::parse("K7Q2XM")?,
     ///     me: MemberId(1),
     ///     host: MemberId(1),
@@ -235,6 +236,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// let code = RoomCode::parse("K7Q2XM")?;
     /// let bo = DisplayName::parse("Bo")?;
     /// let gateway = Arc::new(FakeGateway::new(Ok(RoomViewParts {
+    ///     disconnected: vec![],
     ///     code: code.clone(),
     ///     me: MemberId(2),
     ///     host: MemberId(1),
@@ -346,6 +348,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// let item = MediaItem::new(film.clone(), MediaTitle::parse("Film")?, Millis(5_400_000))?;
     /// let bo = DisplayName::parse("Bo")?;
     /// let gateway = FakeGateway::new(Ok(RoomViewParts {
+    ///     disconnected: vec![],
     ///     code: RoomCode::parse("K7Q2XM")?,
     ///     me: MemberId(2),
     ///     host: MemberId(1),

@@ -4,11 +4,14 @@
 mod clock;
 mod ids;
 
-use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
+use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
 use anyhow::Context;
 use app::server::create_room::CreateRoom;
+use app::server::disconnect_member::DisconnectMember;
+use app::server::expire_member::ExpireMember;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
+use app::server::rejoin_room::RejoinRoom;
 use app::server::select_media::SelectMedia;
 use app::server::send_chat::SendChat;
 use app::server::server_time::ServerTime;
@@ -62,6 +65,9 @@ async fn main() -> anyhow::Result<()> {
         create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
+        disconnect_member: DisconnectMember::new(rooms.clone(), clock.clone(), events.clone()),
+        rejoin_room: RejoinRoom::new(rooms.clone(), events.clone()),
+        expire_member: ExpireMember::new(rooms.clone(), clock.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
         send_chat: SendChat::new(rooms, clock.clone(), events),
@@ -72,7 +78,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", args.bind))?;
     tracing::info!("listening on ws://{}/ws", listener.local_addr()?);
-    axum::serve(listener, router(handlers, passphrase))
+    axum::serve(listener, router(handlers, passphrase, Timing::default()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

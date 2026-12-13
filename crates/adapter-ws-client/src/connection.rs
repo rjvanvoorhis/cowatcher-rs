@@ -75,11 +75,13 @@ impl Wire {
                 request_id,
                 member_id,
                 room,
+                reconnect_token: _, // stored by plan 017
             }
             | ServerMessage::RoomJoined {
                 request_id,
                 member_id,
                 room,
+                reconnect_token: _, // stored by plan 017
             } => {
                 let waiter = self
                     .waiters
@@ -131,6 +133,22 @@ impl Wire {
                 host: MemberId(host),
                 revision: Revision(revision),
             }),
+            ServerMessage::MemberDisconnected {
+                revision,
+                member_id,
+            } => ServerEvent::Update(RoomUpdate::MemberDisconnected {
+                member: MemberId(member_id),
+                revision: Revision(revision),
+            }),
+            ServerMessage::MemberReconnected {
+                revision,
+                member_id,
+            } => ServerEvent::Update(RoomUpdate::MemberReconnected {
+                member: MemberId(member_id),
+                revision: Revision(revision),
+            }),
+            // Only answers our own `leave_room`, sent while the connection closes.
+            ServerMessage::Left { .. } => return Ok(None),
             ServerMessage::ChatPosted { message } => {
                 ServerEvent::Chat(mapping::chat_message(&message)?)
             }
@@ -186,7 +204,11 @@ pub(crate) async fn run(
         };
         match input {
             Input::Command(None) => break End::Quiet(None),
-            Input::Command(Some(Command::Leave(done))) => break End::Quiet(Some(done)),
+            Input::Command(Some(Command::Leave(done))) => {
+                // Free the seat at once; a failed send just means it is already gone.
+                let _ = send(&mut socket, &wire.outbound(Outgoing::Leave, None)).await;
+                break End::Quiet(Some(done));
+            }
             Input::Command(Some(Command::Request { outgoing, waiter })) => {
                 let message = wire.outbound(outgoing, waiter);
                 if !send(&mut socket, &message).await {

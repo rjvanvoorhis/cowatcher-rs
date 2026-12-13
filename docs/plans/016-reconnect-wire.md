@@ -463,3 +463,28 @@ about 3 to 4 minutes.
   close. Fix that, not the test.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` (Sonnet), 1 round-trip, about 164k
+  tokens, 43 tool uses, about 20 minutes.
+- **Verification (Opus):** read the server's `rejoin`, `leave`,
+  `drop_member` and `run`; the client's `Command::Leave`; and
+  `RoomView::apply`'s presence arms, against the plan.
+  - A leave drops the event receiver. A rejoin installs one. A drop
+    disconnects and spawns the expiry timer. A stale disconnect is silent.
+    The idle deadline resets on every inbound frame. The client sends
+    `leave_room` before closing. No token is logged.
+  - There is no new `#[allow]` or `#[expect]`.
+  - Nothing outside "Files to touch" changed.
+- **Deviations, accepted:**
+  - `Decision::Reply(Box<Step>)` (clippy `large_enum_variant`).
+  - `leave()` and `drop_member()` were extracted (clippy
+    `too_many_lines`).
+  - The existing `leave_closes_quietly` client test now reads the
+    `leave_room` frame first. That follows from the planned change.
+  - `CannotRejoin` shares the `Internal` arm (clippy `match_same_arms`).
+  - One extra server test (`leave_room_before_hello_needs_hello`).
+  - The `leave` doc went on the impl method.
+- **Checks (re-run here):**
+  - `scripts/check.sh` passes 4/4, with 378 tests.
+  - `cargo test -p adapter-ws-server --test rooms` was run 3 times in a
+    row, 45/45 each time, so the timer tests are stable.

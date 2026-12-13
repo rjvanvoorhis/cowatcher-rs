@@ -29,6 +29,8 @@ pub(crate) enum Outgoing {
     SelectMedia(Option<MediaFingerprint>),
     Chat(ChatText),
     Ping(LocalInstant),
+    /// Give up the seat at once (sent as the connection closes).
+    Leave,
 }
 
 /// Why a server message could not be turned into domain values.
@@ -86,6 +88,7 @@ pub(crate) fn client_message(request_id: u64, outgoing: Outgoing) -> ClientMessa
             request_id,
             client_sent_ms,
         },
+        Outgoing::Leave => ClientMessage::LeaveRoom { request_id },
     }
 }
 
@@ -103,6 +106,8 @@ pub(crate) fn reject_reason(code: &ErrorCode) -> RejectReason {
         | ErrorCode::MalformedMessage
         | ErrorCode::AlreadyInRoom
         | ErrorCode::NotInRoom
+        // plan 017 gives rejoining its own reason
+        | ErrorCode::CannotRejoin
         | ErrorCode::Internal => RejectReason::Internal,
     }
 }
@@ -184,6 +189,7 @@ pub(crate) fn view_parts(me: u64, room: &RoomSnapshot) -> Result<RoomViewParts, 
         host: MemberId(room.host),
         revision: Revision(room.revision),
         members,
+        disconnected: room.disconnected.iter().copied().map(MemberId).collect(),
         media,
         active,
         chat,
@@ -309,6 +315,7 @@ mod tests {
                     client_sent_ms: 1_000,
                 },
             ),
+            (Outgoing::Leave, ClientMessage::LeaveRoom { request_id: 7 }),
         ];
         for (outgoing, expected) in table {
             assert_eq!(
@@ -335,6 +342,7 @@ mod tests {
                     display_name: "Bo".into(),
                 },
             ],
+            disconnected: vec![2],
             media: vec![film_dto()],
             active: Some(ActiveMediaDto {
                 fingerprint: "film".into(),
@@ -366,6 +374,7 @@ mod tests {
                     name: name("Bo"),
                 },
             ],
+            disconnected: vec![MemberId(2)],
             media: vec![film()],
             active: Some(ActiveMedia::new(
                 fp("film"),

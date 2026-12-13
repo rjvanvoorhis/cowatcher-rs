@@ -6,10 +6,13 @@
     reason = "test helpers outside #[test] fns; a panic is the failure report"
 )]
 
-use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
+use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
 use app::server::create_room::CreateRoom;
+use app::server::disconnect_member::DisconnectMember;
+use app::server::expire_member::ExpireMember;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
+use app::server::rejoin_room::RejoinRoom;
 use app::server::select_media::SelectMedia;
 use app::server::send_chat::SendChat;
 use app::server::server_time::ServerTime;
@@ -37,17 +40,24 @@ async fn start() -> (SocketAddr, Arc<InMemoryRooms>) {
 }
 
 async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
-    start_with(None).await
+    start_with(None, Timing::default()).await
+}
+
+async fn start_timed(timing: Timing) -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
+    start_with(None, timing).await
 }
 
 const SECRET: &str = "correct horse";
 
 async fn start_protected() -> SocketAddr {
-    start_with(Some(Passphrase::new(SECRET).unwrap())).await.0
+    start_with(Some(Passphrase::new(SECRET).unwrap()), Timing::default())
+        .await
+        .0
 }
 
 async fn start_with(
     passphrase: Option<Passphrase>,
+    timing: Timing,
 ) -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(ServerInstant(50_000)));
     let rooms = Arc::new(InMemoryRooms::new());
@@ -57,12 +67,15 @@ async fn start_with(
         create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
+        disconnect_member: DisconnectMember::new(rooms.clone(), clock.clone(), events.clone()),
+        rejoin_room: RejoinRoom::new(rooms.clone(), events.clone()),
+        expire_member: ExpireMember::new(rooms.clone(), clock.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
         send_chat: SendChat::new(rooms.clone(), clock.clone(), events),
         server_time: ServerTime::new(clock.clone()),
     };
-    let app = router(handlers, passphrase);
+    let app = router(handlers, passphrase, timing);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -173,6 +186,7 @@ async fn hello_then_create_room() {
         ServerMessage::RoomCreated {
             request_id: 1,
             member_id: 1,
+            reconnect_token: "token-1".into(),
             room: RoomSnapshot {
                 code: "AAAAAA".into(),
                 host: 1,
@@ -181,6 +195,7 @@ async fn hello_then_create_room() {
                     id: 1,
                     display_name: "Ana".into()
                 }],
+                disconnected: vec![],
                 media: vec![item("sha256:abc", 5_400_000)],
                 active: None,
                 chat: vec![],
@@ -352,7 +367,7 @@ async fn second_create_is_refused() {
 }
 
 #[tokio::test]
-async fn closing_deletes_the_room() {
+async fn leaving_deletes_the_room() {
     let (addr, rooms) = start().await;
     let mut client = ready(addr).await;
     send(&mut client, &create(1, "Ana", vec![])).await;
@@ -361,15 +376,18 @@ async fn closing_deletes_the_room() {
         ServerMessage::RoomCreated { .. }
     ));
     assert_eq!(rooms.len(), 1);
-    client.close(None).await.unwrap();
-    drop(client);
+    send(&mut client, &ClientMessage::LeaveRoom { request_id: 2 }).await;
+    assert_eq!(
+        recv(&mut client).await,
+        ServerMessage::Left { request_id: 2 }
+    );
     for _ in 0..200 {
         if rooms.is_empty() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("room was not deleted after the client closed");
+    panic!("room was not deleted after the client left");
 }
 
 #[tokio::test]
@@ -435,11 +453,13 @@ async fn join_room_and_broadcast() {
         ServerMessage::RoomJoined {
             request_id: 5,
             member_id: 2,
+            reconnect_token: "token-2".into(),
             room: RoomSnapshot {
                 code: "AAAAAA".into(),
                 host: 1,
                 revision: 1,
                 members: vec![member(1, "Ana"), member(2, "Bo")],
+                disconnected: vec![],
                 media: vec![],
                 active: None,
                 chat: vec![],
@@ -481,8 +501,8 @@ async fn host_leaving_passes_host() {
         recv(&mut ana).await,
         ServerMessage::MemberJoined { .. }
     ));
-    ana.close(None).await.unwrap();
-    drop(ana);
+    send(&mut ana, &ClientMessage::LeaveRoom { request_id: 8 }).await;
+    assert_eq!(recv(&mut ana).await, ServerMessage::Left { request_id: 8 });
     assert_eq!(
         recv(&mut bo).await,
         ServerMessage::MemberLeft {
@@ -510,8 +530,8 @@ async fn member_leaving_is_broadcast() {
         recv(&mut bo).await,
         ServerMessage::MemberJoined { .. }
     ));
-    bo.close(None).await.unwrap();
-    drop(bo);
+    send(&mut bo, &ClientMessage::LeaveRoom { request_id: 8 }).await;
+    assert_eq!(recv(&mut bo).await, ServerMessage::Left { request_id: 8 });
     let left = ServerMessage::MemberLeft {
         revision: 3,
         member_id: 2,
@@ -892,4 +912,182 @@ async fn chat_requires_hello_and_a_room() {
     let mut client = ready(addr).await;
     send(&mut client, &chat(2, "x")).await;
     expect_error(recv(&mut client).await, Some(2), &ErrorCode::NotInRoom);
+}
+
+fn rejoin(request_id: u64, code: &str, member_id: u64, token: &str) -> ClientMessage {
+    ClientMessage::RejoinRoom {
+        request_id,
+        code: code.into(),
+        member_id,
+        token: token.into(),
+    }
+}
+
+/// Waits until `client` is quiet for 300 ms; panics if anything arrives.
+async fn expect_silence(client: &mut Client) {
+    let next = timeout(Duration::from_millis(300), client.next()).await;
+    assert!(next.is_err(), "unexpected message: {next:?}");
+}
+
+/// Ana hosts `AAAAAA` and Bo joins as member 2 (token `token-2`); Ana's
+/// `member_joined` is drained. The room's revision is 1.
+async fn ana_and_bo(addr: SocketAddr) -> (Client, Client) {
+    let mut ana = host(addr, "Ana").await;
+    let (bo, reply) = joiner(addr, "Bo").await;
+    assert!(matches!(reply, ServerMessage::RoomJoined { .. }));
+    assert!(matches!(
+        recv(&mut ana).await,
+        ServerMessage::MemberJoined { .. }
+    ));
+    (ana, bo)
+}
+
+fn disconnected(revision: u64, member_id: u64) -> ServerMessage {
+    ServerMessage::MemberDisconnected {
+        revision,
+        member_id,
+    }
+}
+
+#[tokio::test]
+async fn leave_room_outside_a_room_is_not_in_room() {
+    let (addr, _rooms) = start().await;
+    let mut client = ready(addr).await;
+    send(&mut client, &ClientMessage::LeaveRoom { request_id: 3 }).await;
+    expect_error(recv(&mut client).await, Some(3), &ErrorCode::NotInRoom);
+}
+
+#[tokio::test]
+async fn leave_room_before_hello_needs_hello() {
+    let (addr, _rooms) = start().await;
+    let mut client = connect(addr).await;
+    send(&mut client, &ClientMessage::LeaveRoom { request_id: 3 }).await;
+    expect_error(recv(&mut client).await, Some(3), &ErrorCode::HelloRequired);
+}
+
+#[tokio::test]
+async fn rejoin_inside_a_room_is_already_in_room() {
+    let (addr, _rooms) = start().await;
+    let mut ana = host(addr, "Ana").await;
+    send(&mut ana, &rejoin(3, "AAAAAA", 1, "token-1")).await;
+    expect_error(recv(&mut ana).await, Some(3), &ErrorCode::AlreadyInRoom);
+}
+
+#[tokio::test]
+async fn a_dropped_member_is_held_and_announced() {
+    let (addr, rooms) = start().await;
+    let (mut ana, mut bo) = ana_and_bo(addr).await;
+    bo.close(None).await.unwrap();
+    drop(bo);
+    assert_eq!(recv(&mut ana).await, disconnected(2, 2));
+    assert_eq!(rooms.len(), 1);
+}
+
+#[tokio::test]
+async fn a_drop_while_playing_pauses_the_room() {
+    let (addr, _rooms, clock) = start_with_clock().await;
+    let (mut ana, mut bo) = room_with_item(addr).await;
+    send(&mut ana, &select(4, Some("sha256:abc"))).await;
+    assert_eq!(recv(&mut ana).await, accepted(4, 2));
+    recv(&mut ana).await;
+    recv(&mut bo).await;
+    send(&mut ana, &ClientMessage::Play { request_id: 5 }).await;
+    assert_eq!(recv(&mut ana).await, accepted(5, 3));
+    recv(&mut ana).await;
+    clock.advance(Millis(5_000));
+    bo.close(None).await.unwrap();
+    drop(bo);
+    assert_eq!(recv(&mut ana).await, disconnected(4, 2));
+    assert_eq!(recv(&mut ana).await, changed(5, paused(5_000)));
+}
+
+#[tokio::test]
+async fn rejoin_restores_the_seat() {
+    let (addr, _rooms) = start().await;
+    let (mut ana, mut bo) = ana_and_bo(addr).await;
+    bo.close(None).await.unwrap();
+    drop(bo);
+    assert_eq!(recv(&mut ana).await, disconnected(2, 2));
+
+    let mut bo = ready(addr).await;
+    send(&mut bo, &rejoin(6, "AAAAAA", 2, "token-2")).await;
+    let ServerMessage::RoomJoined {
+        request_id,
+        member_id,
+        room,
+        reconnect_token,
+    } = recv(&mut bo).await
+    else {
+        panic!("expected room_joined");
+    };
+    assert_eq!((request_id, member_id), (6, 2));
+    assert_eq!(reconnect_token, "token-2");
+    assert_eq!(room.disconnected, Vec::<u64>::new());
+    assert_eq!(
+        recv(&mut ana).await,
+        ServerMessage::MemberReconnected {
+            revision: 3,
+            member_id: 2,
+        }
+    );
+}
+
+#[tokio::test]
+async fn rejoin_with_a_wrong_token_is_refused() {
+    let (addr, _rooms) = start().await;
+    let _ana = host(addr, "Ana").await;
+    let mut client = ready(addr).await;
+    send(&mut client, &rejoin(3, "AAAAAA", 1, "wrong")).await;
+    expect_error(recv(&mut client).await, Some(3), &ErrorCode::CannotRejoin);
+    send(&mut client, &rejoin(4, "BBBBBB", 1, "token-1")).await;
+    expect_error(recv(&mut client).await, Some(4), &ErrorCode::RoomNotFound);
+    send(&mut client, &rejoin(5, "!!", 1, "token-1")).await;
+    expect_error(recv(&mut client).await, Some(5), &ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn rejoin_takes_over_a_live_seat() {
+    let (addr, _rooms) = start().await;
+    let (mut ana, mut bo) = ana_and_bo(addr).await;
+    let mut bo2 = ready(addr).await;
+    send(&mut bo2, &rejoin(6, "AAAAAA", 2, "token-2")).await;
+    assert!(matches!(
+        recv(&mut bo2).await,
+        ServerMessage::RoomJoined { member_id: 2, .. }
+    ));
+    expect_closed(&mut bo).await;
+    expect_silence(&mut ana).await;
+}
+
+#[tokio::test]
+async fn an_expired_member_leaves() {
+    let timing = Timing {
+        expiry_delay: Duration::from_millis(300),
+        ..Timing::default()
+    };
+    let (addr, _rooms, clock) = start_timed(timing).await;
+    let (mut ana, mut bo) = ana_and_bo(addr).await;
+    bo.close(None).await.unwrap();
+    drop(bo);
+    assert_eq!(recv(&mut ana).await, disconnected(2, 2));
+    clock.advance(Millis(120_000));
+    assert_eq!(
+        recv(&mut ana).await,
+        ServerMessage::MemberLeft {
+            revision: 3,
+            member_id: 2,
+            host: 1,
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_closed() {
+    let timing = Timing {
+        idle_timeout: Duration::from_millis(300),
+        ..Timing::default()
+    };
+    let (addr, _rooms, _clock) = start_timed(timing).await;
+    let mut client = ready(addr).await;
+    expect_closed(&mut client).await;
 }

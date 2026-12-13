@@ -62,16 +62,16 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    is still to do.
 7. **Reconnecting** (open question 6, answered; see Decisions). Plan 015
    [done]: domain (seats with a reconnect token and connected/disconnected
-   presence, auto-pause, grace expiry) and the server use cases. Plan 016:
-   protocol v2 on both sides (rejoin, leave, presence broadcasts) and the
-   server adapter's wiring (disconnect on drop, the expiry timer, an idle
-   timeout). Plan 017: the client rejoins automatically.
+   presence, auto-pause, grace expiry) and the server use cases. Plan 016
+   [done]: the protocol on both sides (rejoin, leave, presence broadcasts;
+   no version bump) and the server adapter's wiring (disconnect on drop,
+   the expiry timer, an idle timeout). Plan 017: the client rejoins automatically.
 
 ## Behaviors
 
 | Side | Area | Use cases |
 |---|---|---|
-| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called when a connection drops), `JoinRoom` [done], `DisconnectMember` [done], `RejoinRoom` [done], `ExpireMember` [done] (the last three are wired in plan 016) |
+| Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called by `leave_room`), `JoinRoom` [done], `DisconnectMember` [done], `RejoinRoom` [done], `ExpireMember` [done] |
 | Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done) |
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [done] (any member; broadcast to every member, the sender included) |
@@ -210,7 +210,12 @@ resync. It validates before changing anything. `ActiveMedia::new` exists so
 clients can build one. It also keeps the chat (`RoomViewParts.chat`,
 `receive_chat`, `chat()`): chat has no revision, so it is ordered by
 `ChatSeq` (one not after the last kept is `Stale`, gaps are tolerated) and
-capped at `CHAT_HISTORY_CAPACITY`.
+capped at `CHAT_HISTORY_CAPACITY`. It also keeps presence:
+`RoomViewParts.disconnected` (members whose connection is down, in join
+order; each must be a member), `disconnected()` and `is_connected(id)`.
+`RoomUpdate::MemberDisconnected` and `MemberReconnected` change it (each
+needs a member and bumps the revision), and `MemberLeft` clears the
+leaver.
 
 ## Sync semantics
 
@@ -301,8 +306,8 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `domain` | both | [done] (rooms, members, media, chat, playback, clock offset, client drift, echo, and room view) |
 | `app` (`server`, `client` modules) | both | [done] server: `CreateRoom`, `JoinRoom`, `LeaveRoom`, `DisconnectMember`, `RejoinRoom`, `ExpireMember`, `SelectMedia`, `SubmitIntent`, `SendChat`, `ServerTime`; client: ports and `ClientSession` |
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection, playback intents, and chat |
-| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
-| `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
+| `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback; reconnecting (`leave_room`, rejoin, presence, the expiry timer, an idle timeout) is wired, with `Timing` for tests |
+| `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls); `leave` sends `leave_room` |
 | `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] (Unix socket; Windows named pipe, compile-checked) |
 | `adapter-fingerprint` (`SampledFingerprinter` implements `MediaFingerprinter`; `cw1` format, `sha2`) | client | [done] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
@@ -325,11 +330,16 @@ in-process cache). A persistent store would be its own adapter.
   `select_media { request_id, fingerprint | null }` (host only),
   `time_ping { request_id, client_sent_ms }` (any time after `hello`),
   `play { request_id }`, `pause { request_id }`, `seek { request_id,
-  position_ms }`, `send_chat { request_id, text }`.
+  position_ms }`, `send_chat { request_id, text }`, `leave_room { request_id
+  }`. A ready connection (not in a room) may instead send `rejoin_room {
+  request_id, code, member_id, token }`.
 - **Server to client:** `welcome { protocol_version }`, `room_created {
-  request_id, member_id, room }` (a full `RoomSnapshot`: code, host, revision,
-  members, media, active with playback, chat), `room_joined { request_id,
-  member_id, room }`, `time_pong { request_id, client_sent_ms, server_ms }`,
+  request_id, member_id, room, reconnect_token }` (a full `RoomSnapshot`:
+  code, host, revision, members, `disconnected` (member ids, in join order),
+  media, active with playback, chat), `room_joined { request_id,
+  member_id, room, reconnect_token }` (it also answers a successful
+  `rejoin_room`, with the same member id and token), `left { request_id }`
+  (the reply to `leave_room`), `time_pong { request_id, client_sent_ms, server_ms }`,
   `accepted { request_id, revision }` (for media
   selection, intents including no-ops, and chat, whose revision is the
   room's unchanged current one), and `error { request_id, code,
@@ -342,10 +352,14 @@ in-process cache). A persistent store would be its own adapter.
   sends none. `chat_posted { message: { seq, author, author_name, text,
   sent_at_server_ms } }` likewise goes to every member, the sender
   included, after its `accepted`; it has no revision.
+  `member_disconnected { revision, member_id }` and `member_reconnected {
+  revision, member_id }` go to every other member when a seat's connection
+  drops or comes back.
 - **Error codes:** `unsupported_version`, `wrong_passphrase`, `hello_required`,
   `malformed_message`, `invalid_request`, `already_in_room`,
   `room_not_found`, `room_full`, `not_in_room`, `not_host`,
-  `no_active_media`, `internal`. A join code that doesn't parse, an unknown
+  `no_active_media`, `cannot_rejoin` (the seat is gone or the token is
+  wrong), `internal`. A join code that doesn't parse, an unknown
   fingerprint, a seek past the end, play at the end, and blank or too-long
   chat text are `invalid_request`.
 
@@ -359,7 +373,13 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - A request that fails a domain rule gets `invalid_request`, with the domain
   error's message.
 - Every inbound message gets exactly one reply; broadcasts are extra.
-- When the connection closes, its member leaves the room.
+- `leave_room` leaves the room, and the connection goes back to ready.
+- A close, an error, the idle timeout, or the event channel ending
+  (falling behind, or a rejoin took over) disconnects the member, who
+  keeps their seat for the grace period.
+- The idle timeout is 30 s without an inbound frame.
+- Incompatible changes are made in place until the server is first deployed
+  (plan 016 added reconnecting without a version bump).
 
 ## Decisions
 
@@ -448,8 +468,22 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
     behind the server passphrase.
   - A took-over rejoin publishes nothing and bumps nothing; only the
     subscription moves.
-  - Until plan 016, the adapter's `event_message` drops the two new events
-    (nothing publishes them yet).
+- **The server holds a dropped seat with a timer** (plan 016).
+  - What ends a connection: `leave_room` runs `LeaveRoom`. A close, a
+    socket error, the idle timeout, or the event channel ending (falling
+    behind, or replaced by a rejoin that took over) runs `DisconnectMember`
+    with the connection's link.
+  - On `Disconnected`, a task sleeps `Timing::expiry_delay` and calls
+    `ExpireMember`. The delay is `RECONNECT_GRACE` + 1 s: tokio's timer and
+    the server clock are different clocks, and an early fire would be
+    `NotDue` and hold the seat forever.
+  - The idle timeout is 30 s, three of the client's 10 s `time_ping`s; any
+    inbound frame, including WebSocket ping and pong, resets it.
+  - `Timing { idle_timeout, expiry_delay }` is a parameter of `router` so
+    tests can shrink both; `Default` is production.
+  - A rejoin that took over replaces the old subscription in the
+    `Broadcaster`; the old connection sees its event channel end and
+    closes, and its `DisconnectMember` is stale.
 - **Chat keeps the last 500 messages in memory** (user decision), with
   sequence numbers that keep counting after old ones drop off.
 - **`RoomRepository::update` takes a closure** that returns its result plus
@@ -612,7 +646,8 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 - **No dead-link timeout in the client adapter yet** (plan 007). The
   session's `time_ping` every 10 s keeps the Funnel connection busy;
   detecting a silently dead link only pays off together with reconnecting
-  (open question 6).
+  (open question 6). The server side has one since plan 016 (30 s idle);
+  the client's comes with plan 017.
 - **mpv exiting ends the player's event channel** (plan 008).
   `MpvPlayer::start` spawns mpv and returns `(MpvPlayer, Receiver<PlayerEvent>)`,
   like `WsGateway::connect`. When mpv exits (window closed, crash) or the

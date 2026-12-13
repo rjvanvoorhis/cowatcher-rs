@@ -46,6 +46,7 @@ fn member(id: u64, name: &str) -> Result<Member, Box<dyn std::error::Error>> {
 
 fn parts() -> Result<RoomViewParts, Box<dyn std::error::Error>> {
     Ok(RoomViewParts {
+        disconnected: vec![],
         code: RoomCode::parse("K7Q2XM")?,
         me: MemberId(2),
         host: MemberId(1),

@@ -55,6 +55,22 @@ pub enum ClientMessage {
         request_id: u64,
         text: String,
     },
+    /// Take back a held seat after a dropped connection. Valid only when
+    /// the connection is ready (after `hello`, not in a room). Answered with
+    /// `room_joined` (same member id and token) or an `error`
+    /// (`cannot_rejoin`, `room_not_found`, `invalid_request`).
+    RejoinRoom {
+        request_id: u64,
+        code: String,
+        member_id: u64,
+        /// The `reconnect_token` from `room_created`/`room_joined`. Secret; never log it.
+        token: String,
+    },
+    /// Leave the room at once, without holding the seat. Valid only when in
+    /// a room. Answered with `left`.
+    LeaveRoom {
+        request_id: u64,
+    },
 }
 
 /// Messages the server sends.
@@ -68,11 +84,16 @@ pub enum ServerMessage {
         request_id: u64,
         member_id: u64,
         room: RoomSnapshot,
+        /// Secret; send it back in `rejoin_room`; never log it.
+        reconnect_token: String,
     },
+    /// Answers `join_room`, and also a successful `rejoin_room`.
     RoomJoined {
         request_id: u64,
         member_id: u64,
         room: RoomSnapshot,
+        /// Secret; send it back in `rejoin_room`; never log it.
+        reconnect_token: String,
     },
     MemberJoined {
         revision: u64,
@@ -82,6 +103,20 @@ pub enum ServerMessage {
         revision: u64,
         member_id: u64,
         host: u64,
+    },
+    /// Broadcast: a member's connection dropped and their seat is held.
+    MemberDisconnected {
+        revision: u64,
+        member_id: u64,
+    },
+    /// Broadcast: a member with a held seat rejoined.
+    MemberReconnected {
+        revision: u64,
+        member_id: u64,
+    },
+    /// Reply to `leave_room`.
+    Left {
+        request_id: u64,
     },
     Accepted {
         request_id: u64,
@@ -122,6 +157,8 @@ pub enum ErrorCode {
     NotInRoom,
     NotHost,
     NoActiveMedia,
+    /// The seat is gone (expired or left) or the token is wrong.
+    CannotRejoin,
     Internal,
 }
 
@@ -144,6 +181,8 @@ pub struct RoomSnapshot {
     pub host: u64,
     pub revision: u64,
     pub members: Vec<MemberDto>,
+    /// Ids of members whose connection is down, in join order.
+    pub disconnected: Vec<u64>,
     pub media: Vec<MediaItemDto>,
     pub active: Option<ActiveMediaDto>,
     pub chat: Vec<ChatMessageDto>,
@@ -265,6 +304,7 @@ mod tests {
                 id: 1,
                 display_name: "Ana".into(),
             }],
+            disconnected: vec![2],
             media: vec![item()],
             active: Some(ActiveMediaDto {
                 fingerprint: "sha256:abc".into(),
@@ -290,8 +330,9 @@ mod tests {
                 request_id: 7,
                 member_id: 1,
                 room: snapshot(),
+                reconnect_token: "tok".into(),
             },
-            r#"{"type":"room_created","request_id":7,"member_id":1,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]}}"#,
+            r#"{"type":"room_created","request_id":7,"member_id":1,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"disconnected":[2],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]},"reconnect_token":"tok"}"#,
         );
     }
 
@@ -314,8 +355,9 @@ mod tests {
                 request_id: 3,
                 member_id: 2,
                 room: snapshot(),
+                reconnect_token: "tok".into(),
             },
-            r#"{"type":"room_joined","request_id":3,"member_id":2,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]}}"#,
+            r#"{"type":"room_joined","request_id":3,"member_id":2,"room":{"code":"K7Q2XM","host":1,"revision":0,"members":[{"id":1,"display_name":"Ana"}],"disconnected":[2],"media":[{"fingerprint":"sha256:abc","title":"Movie","duration_ms":5400000}],"active":{"fingerprint":"sha256:abc","playback":{"state":"playing","from_ms":1000,"since_server_ms":50000}},"chat":[{"seq":1,"author":1,"author_name":"Ana","text":"hi","sent_at_server_ms":49000}]},"reconnect_token":"tok"}"#,
         );
     }
 
@@ -342,6 +384,57 @@ mod tests {
                 host: 2,
             },
             r#"{"type":"member_left","revision":2,"member_id":1,"host":2}"#,
+        );
+    }
+
+    #[test]
+    fn rejoin_and_leave() {
+        assert_wire(
+            &ClientMessage::RejoinRoom {
+                request_id: 11,
+                code: "K7Q2XM".into(),
+                member_id: 2,
+                token: "tok".into(),
+            },
+            r#"{"type":"rejoin_room","request_id":11,"code":"K7Q2XM","member_id":2,"token":"tok"}"#,
+        );
+        assert_wire(
+            &ClientMessage::LeaveRoom { request_id: 12 },
+            r#"{"type":"leave_room","request_id":12}"#,
+        );
+        assert_wire(
+            &ServerMessage::Left { request_id: 12 },
+            r#"{"type":"left","request_id":12}"#,
+        );
+    }
+
+    #[test]
+    fn presence_broadcasts() {
+        assert_wire(
+            &ServerMessage::MemberDisconnected {
+                revision: 3,
+                member_id: 2,
+            },
+            r#"{"type":"member_disconnected","revision":3,"member_id":2}"#,
+        );
+        assert_wire(
+            &ServerMessage::MemberReconnected {
+                revision: 4,
+                member_id: 2,
+            },
+            r#"{"type":"member_reconnected","revision":4,"member_id":2}"#,
+        );
+    }
+
+    #[test]
+    fn cannot_rejoin_error() {
+        assert_wire(
+            &ServerMessage::Error {
+                request_id: Some(11),
+                code: ErrorCode::CannotRejoin,
+                message: "m".into(),
+            },
+            r#"{"type":"error","request_id":11,"code":"cannot_rejoin","message":"m"}"#,
         );
     }
 

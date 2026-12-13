@@ -6,21 +6,23 @@ use crate::{EVENT_BUFFER, Handlers, Shared};
 use app::server::create_room::{CreateRoomError, CreateRoomRequest};
 use app::server::join_room::{JoinRoomError, JoinRoomRequest};
 use app::server::ports::{IdGenerator, RepositoryError, RoomRepository, ServerClock};
+use app::server::rejoin_room::{RejoinRoomError, RejoinRoomRequest};
 use app::server::select_media::SelectMediaError;
 use app::server::send_chat::SendChatError;
 use app::server::submit_intent::SubmitIntentError;
 use axum::extract::ws::{Message, WebSocket};
 use domain::chat::ChatText;
-use domain::ids::{LinkId, MemberId, RoomCode};
+use domain::ids::{LinkId, MemberId, ReconnectToken, RoomCode};
 use domain::media::MediaFingerprint;
 use domain::member::DisplayName;
 use domain::playback::PlaybackIntent;
-use domain::room::{Departure, Revision, RoomError};
+use domain::room::{Departure, Disconnect, Expiry, Revision, RoomError};
 use domain::time::Millis;
 use protocol::{ClientMessage, ErrorCode, MediaItemDto, PROTOCOL_VERSION, ServerMessage};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnState {
@@ -57,7 +59,7 @@ fn error(request_id: Option<u64>, code: ErrorCode, message: impl Into<String>) -
 /// The outcome of looking at a message in the current state.
 enum Decision<'a> {
     /// Answer without running a use case.
-    Reply(Step),
+    Reply(Box<Step>),
     /// Run the create-room use case with these fields.
     Create {
         request_id: u64,
@@ -69,6 +71,19 @@ enum Decision<'a> {
         request_id: u64,
         code: &'a str,
         display_name: &'a str,
+    },
+    /// Run the rejoin-room use case with these fields.
+    Rejoin {
+        request_id: u64,
+        code: &'a str,
+        member_id: u64,
+        token: &'a str,
+    },
+    /// Run the leave-room use case.
+    Leave {
+        request_id: u64,
+        code: RoomCode,
+        member: MemberId,
     },
     /// Run the select-media use case.
     Select {
@@ -98,6 +113,13 @@ enum Decision<'a> {
     },
 }
 
+impl Decision<'_> {
+    /// An answer without running a use case.
+    fn reply(step: Step) -> Self {
+        Decision::Reply(Box::new(step))
+    }
+}
+
 /// Decides what to do with a message: reply directly, or run a use case.
 fn decide<'a>(
     state: &ConnState,
@@ -117,7 +139,7 @@ fn decide_awaiting_hello<'a>(
     message: &'a ClientMessage,
 ) -> Decision<'a> {
     let stay = ConnState::AwaitingHello;
-    Decision::Reply(match message {
+    Decision::reply(match message {
         ClientMessage::Hello {
             protocol_version, ..
         } if *protocol_version != PROTOCOL_VERSION => Step {
@@ -158,6 +180,8 @@ fn decide_awaiting_hello<'a>(
         | ClientMessage::Pause { request_id }
         | ClientMessage::Seek { request_id, .. }
         | ClientMessage::SendChat { request_id, .. }
+        | ClientMessage::RejoinRoom { request_id, .. }
+        | ClientMessage::LeaveRoom { request_id }
         | ClientMessage::TimePing { request_id, .. } => Step::reply(
             error(
                 Some(*request_id),
@@ -174,7 +198,7 @@ fn decide_awaiting_hello<'a>(
 fn decide_ready(message: &ClientMessage) -> Decision<'_> {
     let stay = ConnState::Ready;
     match message {
-        ClientMessage::Hello { .. } => Decision::Reply(Step::reply(
+        ClientMessage::Hello { .. } => Decision::reply(Step::reply(
             error(None, ErrorCode::InvalidRequest, "hello already received"),
             stay,
         )),
@@ -182,7 +206,8 @@ fn decide_ready(message: &ClientMessage) -> Decision<'_> {
         | ClientMessage::Play { request_id }
         | ClientMessage::Pause { request_id }
         | ClientMessage::Seek { request_id, .. }
-        | ClientMessage::SendChat { request_id, .. } => Decision::Reply(Step::reply(
+        | ClientMessage::SendChat { request_id, .. }
+        | ClientMessage::LeaveRoom { request_id } => Decision::reply(Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::NotInRoom,
@@ -205,6 +230,17 @@ fn decide_ready(message: &ClientMessage) -> Decision<'_> {
             request_id: *request_id,
             code: code.as_str(),
             display_name: display_name.as_str(),
+        },
+        ClientMessage::RejoinRoom {
+            request_id,
+            code,
+            member_id,
+            token,
+        } => Decision::Rejoin {
+            request_id: *request_id,
+            code: code.as_str(),
+            member_id: *member_id,
+            token: token.as_str(),
         },
         ClientMessage::CreateRoom {
             request_id,
@@ -235,12 +271,13 @@ fn decide_in_room<'a>(
         intent,
     };
     match message {
-        ClientMessage::Hello { .. } => Decision::Reply(Step::reply(
+        ClientMessage::Hello { .. } => Decision::reply(Step::reply(
             error(None, ErrorCode::InvalidRequest, "hello already received"),
             stay,
         )),
         ClientMessage::CreateRoom { request_id, .. }
-        | ClientMessage::JoinRoom { request_id, .. } => Decision::Reply(Step::reply(
+        | ClientMessage::JoinRoom { request_id, .. }
+        | ClientMessage::RejoinRoom { request_id, .. } => Decision::reply(Step::reply(
             error(
                 Some(*request_id),
                 ErrorCode::AlreadyInRoom,
@@ -248,6 +285,11 @@ fn decide_in_room<'a>(
             ),
             stay,
         )),
+        ClientMessage::LeaveRoom { request_id } => Decision::Leave {
+            request_id: *request_id,
+            code: code.clone(),
+            member,
+        },
         ClientMessage::SelectMedia {
             request_id,
             fingerprint,
@@ -317,6 +359,7 @@ where
                 request_id,
                 member_id: created.host.0,
                 room: snapshot(&created.room),
+                reconnect_token: created.token.as_str().to_owned(),
             },
             ConnState::InRoom {
                 code: created.room.code().clone(),
@@ -376,6 +419,7 @@ where
                 request_id,
                 member_id: joined.member.0,
                 room: snapshot(&joined.room),
+                reconnect_token: joined.token.as_str().to_owned(),
             },
             ConnState::InRoom {
                 code: joined.room.code().clone(),
@@ -399,6 +443,119 @@ where
             Step::reply(
                 error(Some(request_id), ErrorCode::Internal, "could not join room"),
                 ConnState::Ready,
+            )
+        }
+    }
+}
+
+async fn rejoin<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    request_id: u64,
+    code: &str,
+    member_id: u64,
+    token: &str,
+    link: LinkId,
+    tx: mpsc::Sender<ServerMessage>,
+) -> Step
+where
+    R: RoomRepository + Send + Sync,
+    I: IdGenerator + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    let parsed = RoomCode::parse(code)
+        .map_err(|e| e.to_string())
+        .and_then(|code| {
+            ReconnectToken::parse(token)
+                .map(|token| RejoinRoomRequest {
+                    code,
+                    member: MemberId(member_id),
+                    token,
+                })
+                .map_err(|e| e.to_string())
+        });
+    let request = match parsed {
+        Ok(request) => request,
+        Err(message) => {
+            return Step::reply(
+                error(Some(request_id), ErrorCode::InvalidRequest, message),
+                ConnState::Ready,
+            );
+        }
+    };
+    let token = request.token.clone();
+    match handlers.rejoin_room.execute(request, link, tx).await {
+        Ok(room) => Step::reply(
+            ServerMessage::RoomJoined {
+                request_id,
+                member_id,
+                room: snapshot(&room),
+                reconnect_token: token.as_str().to_owned(),
+            },
+            ConnState::InRoom {
+                code: room.code().clone(),
+                member: MemberId(member_id),
+            },
+        ),
+        Err(RejoinRoomError::Repository(RepositoryError::NotFound(code))) => Step::reply(
+            error(
+                Some(request_id),
+                ErrorCode::RoomNotFound,
+                format!("no room with code {code}"),
+            ),
+            ConnState::Ready,
+        ),
+        Err(RejoinRoomError::Room(RoomError::NotAMember(_) | RoomError::WrongToken(_))) => {
+            Step::reply(
+                error(
+                    Some(request_id),
+                    ErrorCode::CannotRejoin,
+                    "that seat is gone or the token is wrong",
+                ),
+                ConnState::Ready,
+            )
+        }
+        Err(e) => {
+            tracing::error!("rejoin_room failed: {e}");
+            Step::reply(
+                error(
+                    Some(request_id),
+                    ErrorCode::Internal,
+                    "could not rejoin room",
+                ),
+                ConnState::Ready,
+            )
+        }
+    }
+}
+
+async fn leave<R, I, C>(
+    handlers: &Handlers<R, I, C>,
+    request_id: u64,
+    code: &RoomCode,
+    member: MemberId,
+    state: &ConnState,
+) -> Step
+where
+    R: RoomRepository + Send + Sync,
+    I: IdGenerator + Send + Sync,
+    C: ServerClock + Send + Sync,
+{
+    match handlers.leave_room.execute(code, member).await {
+        Ok(departure) => {
+            if departure == Departure::LastMember {
+                tracing::info!("room {code} closed");
+            }
+            Step::reply(ServerMessage::Left { request_id }, ConnState::Ready)
+        }
+        Err(e) => {
+            tracing::warn!("leaving room {code} failed: {e}");
+            Step::reply(
+                error(
+                    Some(request_id),
+                    ErrorCode::Internal,
+                    "could not leave room",
+                ),
+                state.clone(),
             )
         }
     }
@@ -550,7 +707,7 @@ where
     C: ServerClock + Send + Sync,
 {
     match decide(state, passphrase, message) {
-        Decision::Reply(step) => step,
+        Decision::Reply(step) => *step,
         Decision::Ping {
             request_id,
             client_sent_ms,
@@ -583,6 +740,30 @@ where
             let step = join(handlers, request_id, code, display_name, link, tx).await;
             if matches!(step.next, ConnState::InRoom { .. }) {
                 *events = Some(rx);
+            }
+            step
+        }
+        Decision::Rejoin {
+            request_id,
+            code,
+            member_id,
+            token,
+        } => {
+            let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+            let step = rejoin(handlers, request_id, code, member_id, token, link, tx).await;
+            if matches!(step.next, ConnState::InRoom { .. }) {
+                *events = Some(rx);
+            }
+            step
+        }
+        Decision::Leave {
+            request_id,
+            code,
+            member,
+        } => {
+            let step = leave(handlers, request_id, &code, member, state).await;
+            if matches!(step.next, ConnState::Ready) {
+                *events = None;
             }
             step
         }
@@ -649,10 +830,15 @@ where
     let link = LinkId(NEXT_LINK.fetch_add(1, Ordering::Relaxed) + 1);
     let mut state = ConnState::AwaitingHello;
     let mut events: Option<mpsc::Receiver<ServerMessage>> = None;
+    let mut last_inbound = Instant::now();
     loop {
         let input = tokio::select! {
             frame = socket.recv() => Input::Frame(frame),
             event = next_event(&mut events) => Input::Event(event),
+            () = tokio::time::sleep_until(last_inbound + shared.timing.idle_timeout) => {
+                tracing::info!("idle; dropping");
+                break;
+            }
         };
         let frame = match input {
             Input::Event(Some(message)) => {
@@ -662,10 +848,15 @@ where
                 continue;
             }
             Input::Event(None) => {
-                tracing::warn!("member fell behind; closing");
+                tracing::warn!(
+                    "event channel closed (fell behind, or a rejoin took over); closing"
+                );
                 break;
             }
-            Input::Frame(Some(Ok(frame))) => frame,
+            Input::Frame(Some(Ok(frame))) => {
+                last_inbound = Instant::now();
+                frame
+            }
             Input::Frame(_) => break,
         };
         let step = match frame {
@@ -708,10 +899,49 @@ where
     }
 
     if let ConnState::InRoom { code, member } = state {
-        match shared.handlers.leave_room.execute(&code, member).await {
-            Ok(Departure::LastMember) => tracing::info!("room {code} closed"),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("leaving room {code} failed: {e}"),
+        drop_member(&shared, code, member, link).await;
+    }
+}
+
+/// A connection ended while in a room: disconnect the member, keeping the
+/// seat, and start the timer that expires it if they never come back.
+async fn drop_member<R, I, C>(
+    shared: &Arc<Shared<R, I, C>>,
+    code: RoomCode,
+    member: MemberId,
+    link: LinkId,
+) where
+    R: RoomRepository + Send + Sync + 'static,
+    I: IdGenerator + Send + Sync + 'static,
+    C: ServerClock + Send + Sync + 'static,
+{
+    match shared
+        .handlers
+        .disconnect_member
+        .execute(&code, member, link)
+        .await
+    {
+        Ok(Disconnect::Disconnected { .. }) => {
+            tracing::info!("member {member} dropped from room {code}; holding the seat");
+            let shared = Arc::clone(shared);
+            tokio::spawn(async move {
+                tokio::time::sleep(shared.timing.expiry_delay).await;
+                match shared.handlers.expire_member.execute(&code, member).await {
+                    Ok(Expiry::Removed(Departure::LastMember)) => {
+                        tracing::info!("room {code} closed");
+                    }
+                    Ok(Expiry::Removed(_)) => {
+                        tracing::info!("member {member} did not come back to room {code}");
+                    }
+                    Ok(Expiry::NotDue) => {}
+                    // The member left, or the room closed, in the meantime.
+                    Err(e) => {
+                        tracing::debug!("expiring member {member} in room {code}: {e}");
+                    }
+                }
+            });
         }
+        Ok(Disconnect::Stale) => {}
+        Err(e) => tracing::warn!("disconnecting member {member} from room {code} failed: {e}"),
     }
 }

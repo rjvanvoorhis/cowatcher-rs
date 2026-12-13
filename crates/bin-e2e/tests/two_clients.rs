@@ -7,12 +7,15 @@
 )]
 
 use adapter_ws_client::{ConnectError, WsGateway};
-use adapter_ws_server::{Broadcaster, Handlers, Passphrase, router};
+use adapter_ws_server::{Broadcaster, Handlers, Passphrase, Timing, router};
 use app::client::ports::{MediaPlayer, ServerEvent};
 use app::client::session::{ClientInput, ClientSession, CreateRequest, JoinRequest, Notice};
 use app::server::create_room::CreateRoom;
+use app::server::disconnect_member::DisconnectMember;
+use app::server::expire_member::ExpireMember;
 use app::server::join_room::JoinRoom;
 use app::server::leave_room::LeaveRoom;
+use app::server::rejoin_room::RejoinRoom;
 use app::server::select_media::SelectMedia;
 use app::server::send_chat::SendChat;
 use app::server::server_time::ServerTime;
@@ -50,12 +53,19 @@ async fn start_with_clock() -> (SocketAddr, Arc<InMemoryRooms>, Arc<ManualClock>
         create_room: CreateRoom::new(rooms.clone(), ids.clone(), events.clone()),
         join_room: JoinRoom::new(rooms.clone(), ids, events.clone()),
         leave_room: LeaveRoom::new(rooms.clone(), events.clone()),
+        disconnect_member: DisconnectMember::new(rooms.clone(), clock.clone(), events.clone()),
+        rejoin_room: RejoinRoom::new(rooms.clone(), events.clone()),
+        expire_member: ExpireMember::new(rooms.clone(), clock.clone(), events.clone()),
         select_media: SelectMedia::new(rooms.clone(), events.clone()),
         submit_intent: SubmitIntent::new(rooms.clone(), clock.clone(), events.clone()),
         send_chat: SendChat::new(rooms.clone(), clock.clone(), events),
         server_time: ServerTime::new(clock.clone()),
     };
-    let app = router(handlers, Some(Passphrase::new(PASSPHRASE).unwrap()));
+    let app = router(
+        handlers,
+        Some(Passphrase::new(PASSPHRASE).unwrap()),
+        Timing::default(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

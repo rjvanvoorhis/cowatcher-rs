@@ -116,6 +116,7 @@ mod tests {
         let code = RoomCode::parse("K7Q2XM").unwrap();
         let bo = DisplayName::parse("Bo").unwrap();
         let gateway = Arc::new(FakeGateway::new(Ok(RoomViewParts {
+            disconnected: vec![],
             code: code.clone(),
             me: MemberId(2),
             host: MemberId(1),

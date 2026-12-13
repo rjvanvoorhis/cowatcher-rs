@@ -134,6 +134,7 @@ fn snapshot(
         host: 1,
         revision,
         members,
+        disconnected: vec![],
         media: vec![film_dto()],
         active,
         chat: vec![],
@@ -161,6 +162,7 @@ async fn joined(snapshot_revision: u64) -> (WsGateway, mpsc::Receiver<ServerEven
             &ServerMessage::RoomJoined {
                 request_id: 1,
                 member_id: 2,
+                reconnect_token: "token-2".into(),
                 room: snapshot(
                     snapshot_revision,
                     vec![member_dto(1, "Ana"), member_dto(2, "Bo")],
@@ -273,6 +275,7 @@ async fn create_room_returns_the_snapshot() {
             &ServerMessage::RoomCreated {
                 request_id: 1,
                 member_id: 1,
+                reconnect_token: "token-1".into(),
                 room: snapshot(0, vec![member_dto(1, "Ana")], None),
             },
         )
@@ -290,6 +293,7 @@ async fn create_room_returns_the_snapshot() {
                 id: MemberId(1),
                 name: name("Ana")
             }],
+            disconnected: vec![],
             media: vec![film()],
             active: None,
             chat: vec![],
@@ -554,6 +558,10 @@ async fn chat_goes_out_and_comes_back() {
 async fn leave_closes_quietly() {
     let (gateway, mut events, mut server) = joined(2).await;
     gateway.leave().await;
+    assert!(matches!(
+        recv(&mut server).await,
+        ClientMessage::LeaveRoom { .. }
+    ));
     let end = timeout(WAIT, server.next()).await.expect("timed out");
     assert!(matches!(end, None | Some(Err(_) | Ok(Message::Close(_)))));
     assert_eq!(next_event(&mut events).await, None);
@@ -567,5 +575,79 @@ async fn wss_handshake_reaches_a_public_server() {
         matches!(result, Err(ConnectError::Protocol(_))),
         "unexpected: {:?}",
         result.map(|_| ())
+    );
+}
+
+#[tokio::test]
+async fn leave_sends_leave_room_before_closing() {
+    let (gateway, _events, mut server) = joined(2).await;
+    gateway.leave().await;
+    assert_eq!(
+        recv(&mut server).await,
+        ClientMessage::LeaveRoom { request_id: 2 }
+    );
+    let end = timeout(WAIT, server.next()).await.expect("timed out");
+    assert!(matches!(end, None | Some(Err(_) | Ok(Message::Close(_)))));
+}
+
+#[tokio::test]
+async fn a_snapshot_with_disconnected_members_maps_them() {
+    let (gateway, _events, mut server) = connected().await;
+    let join = gateway.join_room(code(), name("Bo"));
+    let script = async {
+        recv(&mut server).await;
+        let mut room = snapshot(
+            4,
+            vec![member_dto(1, "Ana"), member_dto(2, "Bo")],
+            Some(film_paused_at_0()),
+        );
+        room.disconnected = vec![2];
+        send(
+            &mut server,
+            &ServerMessage::RoomJoined {
+                request_id: 1,
+                member_id: 1,
+                reconnect_token: "token-9".into(),
+                room,
+            },
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(join, script);
+    assert_eq!(result.unwrap().disconnected, vec![MemberId(2)]);
+}
+
+#[tokio::test]
+async fn presence_broadcasts_become_updates() {
+    let (_gateway, mut events, mut server) = joined(2).await;
+    send(
+        &mut server,
+        &ServerMessage::MemberDisconnected {
+            revision: 3,
+            member_id: 1,
+        },
+    )
+    .await;
+    send(
+        &mut server,
+        &ServerMessage::MemberReconnected {
+            revision: 4,
+            member_id: 1,
+        },
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Update(RoomUpdate::MemberDisconnected {
+            member: MemberId(1),
+            revision: Revision(3),
+        }))
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        Some(ServerEvent::Update(RoomUpdate::MemberReconnected {
+            member: MemberId(1),
+            revision: Revision(4),
+        }))
     );
 }

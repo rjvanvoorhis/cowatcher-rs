@@ -202,6 +202,8 @@ impl SessionGateway for WsGateway {
         self.request(Outgoing::Ping(sent), None).await
     }
 
+    /// Sends `leave_room` (the server frees the seat at once, rather than
+    /// holding it for the grace period), then closes the connection.
     async fn leave(&self) {
         let (done, finished) = oneshot::channel();
         if self.commands.send(Command::Leave(done)).await.is_ok() {
