@@ -6,9 +6,9 @@ Status key: **[done]** implemented, **[next]** planned for the first pass,
 its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
 its mpv player adapter on Linux and Windows (plan 008, plan 013), a command-line client (plan 009),
 and its media fingerprint adapter (plan 010) exist, the server can
-require a passphrase (plan 011), and members can chat (plan 012); the
-and reconnecting (plans 015-017: seats held through a drop, the client
-rejoins by itself); the
+require a passphrase (plan 011), members can chat (plan 012), the client
+reconnects on its own (plans 015-017: seats held through a drop, the client
+rejoins by itself), and there is a first window (plan 020); the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -27,7 +27,8 @@ User-stated context that drives the client and hosting decisions:
   uncertainty is about half that, which drift thresholds must tolerate.
 - **The partner's setup must be minimal:** a zip with the client and
   `mpv.exe`; unzip, double-click, and enter a name and room code. The server
-  URL and the passphrase come preconfigured (baked in at build time). An unsigned
+  URL and the passphrase are typed once in the window and remembered (they
+  may also be baked in at build time as the first defaults). An unsigned
   executable's one-time SmartScreen prompt is accepted. The partner
   double-clicks `cowatcher.exe` (the window; `cowatcher-client.exe` is the
   terminal mode).
@@ -36,9 +37,10 @@ User-stated context that drives the client and hosting decisions:
 
 ## Roadmap
 
-Plans 001–012 are done: the full server side, the client's pure sync
+Plans 001–020 are done: the full server side, the client's pure sync
 logic, the client `app` layer, the client WebSocket, mpv, and fingerprint
-adapters, a command-line client, a server passphrase, and chat. Next, in order (each a `/write-plan` -> `/implement-plan` round):
+adapters, a command-line client, a server passphrase, chat, reconnecting,
+and a first window. Next, in order (each a `/write-plan` -> `/implement-plan` round):
 
 1. **Client `app` layer** [done] (plan 006): ports `SessionGateway`, `MediaPlayer`,
    `MediaFingerprinter`, and a local clock; client use cases (clock-offset
@@ -63,8 +65,9 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    deployment** to the Proxmox LXC behind Tailscale Funnel.
    The Windows build itself is done (plans 013, 014):
    `scripts/check-windows.sh` builds the client on Linux or Windows. The
-   window is done (first version, plan 020). The zip and deployment are
-   still to do.
+   window is done (first version, plan 020; checked by hand on Linux
+   with two windows and a local server on 2026-12-13). The zip and
+   deployment are still to do, after item 8.
 7. **Reconnecting** [done] (open question 6, answered; see Decisions). Plan 015
    [done]: domain (seats with a reconnect token and connected/disconnected
    presence, auto-pause, grace expiry) and the server use cases. Plan 016
@@ -74,13 +77,23 @@ adapters, a command-line client, a server passphrase, and chat. Next, in order (
    [done]: the client rejoins automatically (the adapter redials with
    backoff and `rejoin_room`; the session pauses and holds while offline).
    Item 7 is [done].
+8. **Chat-first rooms and sharing** [next] (user decisions, 2026-12-13;
+   see Decisions). In order:
+   - The window asks for the server URL and passphrase and remembers them.
+   - The wire and server: `create_room` without media, an `add_media`
+     message, and the `AddMedia` use case (host only). No version bump,
+     since the server is not deployed yet.
+   - The client: a session without a player. The host shares a file, each
+     member picks their own copy, mpv opens for the shared item and can be
+     closed (which pauses the room) and reopened, and "Stop sharing"
+     clears the active item.
 
 ## Behaviors
 
 | Side | Area | Use cases |
 |---|---|---|
 | Server | Rooms | `CreateRoom` [done], `LeaveRoom` [done] (called by `leave_room`), `JoinRoom` [done], `DisconnectMember` [done], `RejoinRoom` [done], `ExpireMember` [done] |
-| Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done) |
+| Server | Media | `SelectMedia` [done], `AddMedia` [next] (host only; the `Room` method is done; roadmap item 8) |
 | Server | Playback | `SubmitIntent` [done] (play / pause / seek from a member, ordered into the room's state and broadcast) |
 | Server | Chat | `SendChat` [done] (any member; broadcast to every member, the sender included) |
 | Server | Timing | `ServerTime` [done] (answer a time-sync ping with the server clock) |
@@ -888,6 +901,39 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
     `ucrtbase`, `api-ms-win-crt-*`).
   - The script stays out of `check.sh`: the release build is slow and
     needs per-host tooling.
+- **The window asks for the server URL and passphrase, and remembers
+  them** (user decision, 2026-12-13; revises "the URL and passphrase come
+  preconfigured"). The setup screen has both fields, prefilled from the
+  last successful connection, else from the build-time defaults
+  (`COWATCHER_SERVER`, `COWATCHER_PASSPHRASE`). They are saved to a small
+  settings file in the user's config folder only after a connection
+  succeeds. The passphrase is saved in plain text, which is accepted: it
+  is no more exposed than when baked into the `.exe`. Reading and writing
+  the file is the composition root's job (`bin-client`), not a port: only
+  the window uses it, and nothing needs to fake it. The terminal mode
+  keeps its flags.
+- **Security stays TLS plus one shared passphrase, with no accounts**
+  (user decision, 2026-12-13, confirming open question 9). Funnel's TLS
+  encrypts everything between each client and the server. The server
+  sees plaintext, which is accepted because it is the owner's machine.
+  Per-person keys and end-to-end encrypted chat were considered and
+  declined.
+- **A room starts without media; the host shares a file later** (user
+  decisions, 2026-12-13).
+  - Creating a room needs only a name, so you can chat before anyone picks
+    a file.
+  - Only the host shares (adds and selects) media, as already decided.
+    The host's client fingerprints the file, then sends `add_media`
+    followed by `select_media`.
+  - When an item becomes active, each member picks their own copy. It
+    must match the item's fingerprint before their player opens. A member
+    without a matching file stays in the room and chats.
+  - **Closing your own mpv window pauses the room for everyone**, like a
+    dropped connection does. You go back to chat and can reopen the player
+    to keep watching. The item stays active.
+  - **"Stop sharing"** (host only) clears the active item
+    (`select_media(None)`). Everyone's player closes and everyone goes
+    back to chat.
 
 ## Open questions
 
