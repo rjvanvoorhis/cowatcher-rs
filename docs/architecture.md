@@ -3,8 +3,8 @@
 Status key: **[done]** implemented, **[next]** planned for the first pass,
 **[later]** planned after that. The server can host a room (plan 001) that others join (plan 002) and watch with shared play, pause, and seek (plan 003), and answers time-sync pings (plan 004). The client's sync logic
 (plan 005), its `app` layer (plan 006: ports, `ClientSession`, fakes), and
-its WebSocket adapter (plan 007, with a two-clients end-to-end test) exist,
-but no player adapter or client binary yet; the
+its WebSocket adapter (plan 007, with a two-clients end-to-end test), and
+its mpv player adapter on Linux (plan 008) exist, but no client binary yet; the
 rest below is still the planned model. Revise it as behaviors get built: the
 code wins when the two disagree, and the disagreement is recorded here.
 
@@ -40,9 +40,10 @@ logic, the client `app` layer, and the client WebSocket adapter. Next, in order 
    requests); in-memory fakes. Settles the client event-loop shape.
 2. **`adapter-ws-client`** [done] (plan 007): implements `SessionGateway`; a
    two-clients-one-server test against the real server (`bin-e2e`).
-3. **`adapter-player-mpv`:** a Unix socket first, then the Windows named
-   pipe. Check IPC commands and events against a live mpv (installed on the
-   dev machine).
+3. **`adapter-player-mpv`** [done on Linux] (plan 008): a Unix socket,
+   tested against a live mpv. The Windows named pipe and finding `mpv.exe`
+   next to the client are a follow-up (`connection::run` is already generic
+   over the stream).
 4. **A minimal command-line `bin-client` on Linux**
    (`cowatcher-client --join CODE --file PATH`), to test real sync over the
    NZ link before any GUI.
@@ -266,7 +267,7 @@ See `CLAUDE.md` for the dependency rules. Planned crates:
 | `protocol` | both | [done] v1: hello, create and join room, membership events, media selection and playback intents |
 | `adapter-ws-server` (axum WebSocket at `GET /ws`; drives server use cases, implements `RoomEvents` as `Broadcaster`) | server | [done] for rooms, membership, and playback |
 | `adapter-ws-client` (WebSocket client; implements `SessionGateway`; `WsGateway::connect` does the handshake and `hello`) | client | [done] (`ws://` and `wss://` via rustls) |
-| `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [next] |
+| `adapter-player-mpv` (drives mpv over its JSON IPC: a Unix socket on Linux, a named pipe on Windows; implements `MediaPlayer`) | client | [done] on Linux (Unix socket); Windows named pipe [next] |
 | `adapter-fingerprint` (implements `MediaFingerprinter`) | client | [next] |
 | `adapter-ui-egui` (client window: room, members, chat; driving adapter) | client | [later] |
 | `bin-server` (binary `cowatcher-server`, `--bind` / `COWATCHER_BIND`, default `127.0.0.1:7878`) | server | [done] |
@@ -540,6 +541,37 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
   session's `time_ping` every 10 s keeps the Funnel connection busy;
   detecting a silently dead link only pays off together with reconnecting
   (open question 6).
+- **mpv exiting ends the player's event channel** (plan 008).
+  `MpvPlayer::start` spawns mpv and returns `(MpvPlayer, Receiver<PlayerEvent>)`,
+  like `WsGateway::connect`. When mpv exits (window closed, crash) or the
+  player is dropped, the receiver yields `None`, which `bin-client` turns
+  into `ClientInput::PlayerExited`. No new port or type. On drop the
+  adapter sends `quit`, reaps mpv, and removes the socket file (mpv leaves
+  it behind) before the channel ends.
+- **The user's mpv config is kept** (plan 008). The adapter passes no
+  `--no-config`; the options it relies on (`--idle=yes`, `--pause`,
+  `--keep-open=yes`, `--force-window=yes`, `--no-terminal`,
+  `--no-resume-playback`) go on the command line, which overrides config
+  files. `MpvConfig::extra_args` come after them (the last option wins).
+- **Player events never block the mpv adapter** (plan 008). They are
+  `try_send`'d into a 64-slot channel (`EVENT_BUFFER`) and dropped with a
+  warning when it is full; otherwise a session awaiting `status()` with a
+  full buffer would deadlock against the task that answers it.
+- **A seek is reported at its landing position** (plan 008). After a
+  `seek` event, the next `playback-restart` triggers a `time-pos` read,
+  reported as `Seeked`. A burst (user arrow keys) collapses into one
+  `Seeked`, since a newer seek or a new file makes a pending read stale. A
+  load produces no `Seeked`. The adapter's own seeks are always
+  `absolute+exact` with a 3-decimal string target, so they land on the
+  frame at or after the target, well within `SEEK_ECHO_TOLERANCE`. In
+  `status()`, mpv's "property unavailable" (no frame yet) reads as
+  `seeking: true`, which drift correction leaves alone. Reaching the end
+  with `--keep-open` pauses there and yields `Paused`, which the session
+  sends as a user pause: everyone ends paused at the end.
+- **The mpv adapter tolerates what it doesn't understand** (plan 008):
+  unparseable lines and replies to unknown ids are logged and ignored. This
+  is the opposite of the ws-client rule, because mpv is an external program
+  whose versions vary.
 
 ## Open questions
 

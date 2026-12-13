@@ -543,11 +543,11 @@ Tests (`MILLIS_END = Millis(9_960)`):
    After a 300 ms sleep, `status()` has `paused == false` and `position >
    Millis(0)`. `Pause` → `Paused`. `Pause` again, then a 300 ms sleep, then
    `try_recv()` is `Empty`.
-7. `playing_to_the_end_pauses_there`: `Seek(Millis(9_500))` → `Seeked {
-   9_500 }`. `Resume` → `Resumed`. Then `next_event == Paused` (keep-open's
+7. `playing_to_the_end_pauses_there`: `Seek(Millis(9_480))` → `Seeked {
+   9_480 }`. `Resume` → `Resumed`. Then `next_event == Paused` (keep-open's
    own pause), and `settled` == `{ MILLIS_END, true, false }`.
 8. `mpv_exiting_ends_the_events`: `extra_args` plus `--idle=once` and
-   `--keep-open=no`. Load, `Seek(9_500)` → `Seeked`, `Resume` → `Resumed`,
+   `--keep-open=no`. Load, `Seek(9_480)` → `Seeked`, `Resume` → `Resumed`,
    then `next_event` == `None` (mpv exited at EOF). After that, `status()`
    == `Err(PlayerError::Exited)`, and the socket path doesn't exist.
 
@@ -565,8 +565,9 @@ Tests (`MILLIS_END = Millis(9_960)`):
 4. After the tests: `pgrep -af 'cowatcher-mpv-test'` prints nothing, and
    `ls /tmp/cowatcher-mpv-test-*.sock` matches nothing (only
    `cowatcher-mpv-test-clip-v1.mkv` remains).
-5. The skip path: `cargo test -p adapter-player-mpv --test player --no-run 2>&1 | grep -o 'target/debug/deps/player-[0-9a-f]*'`
-   gives the binary. `env PATH=/nonexistent <binary> --nocapture`: all 8
+5. The skip path: `cargo test -p adapter-player-mpv --test player --no-run 2>&1 | sed -n 's/.*Executable tests\/player.rs (\(.*\))/\1/p'`
+   gives the binary (this cargo puts it under `target/debug/build/.../out/`,
+   not `target/debug/deps/`). `env PATH=/nonexistent <binary> --nocapture`: all 8
    pass, with "skipping: mpv is not installed" printed 7 times.
 6. `cargo tree -p adapter-player-mpv -e normal --depth 1`: exactly `app`,
    `domain`, `serde`, `serde_json`, `thiserror`, `tokio`, `tracing`.
@@ -599,6 +600,9 @@ Tests (`MILLIS_END = Millis(9_960)`):
   - No `child.wait()` in the select.
   - No `--no-config` in `MPV_ARGS` (decision 2).
   - Seek targets are strings, not `f64`s.
+- **Seek targets in the tests are frame-aligned** (the clip is 25 fps, 40 ms
+  frames). An exact seek to a non-frame position lands on the next frame:
+  9_500 reports 9_520. 6_400 and 9_480 are frame boundaries.
 - **`Seeked` lands at 0, or tests 5 and 7 are off by seconds:** the seek
   isn't `absolute+exact`, or the target isn't `seek_target`'s 3-decimal
   string.
@@ -625,3 +629,32 @@ Tests (`MILLIS_END = Millis(9_960)`):
 - Commit (or snapshot) before starting, so the verifier can diff.
 
 ## Routing log
+
+- **Implementer:** `plan-implementer` agent (Sonnet), 1 run and 1
+  follow-up round-trip. About 88k tokens in total (84k for the first run),
+  16 tool calls, about 2.7 min.
+- **Round-trip cause (a plan error, not the implementer's):** tests 7 and 8
+  sought to 9_500 ms and expected `Seeked { 9_500 }`, but the clip is
+  25 fps and an exact seek lands on the next frame (9_520). The implementer
+  stopped and diagnosed it correctly instead of loosening the assertion.
+  The verifier changed the plan to a frame-aligned 9_480 and added a risk
+  note.
+- **Deviations found in verification:** one, and it is acceptable.
+  `ipc::encode` uses `serde_json::to_string(..).unwrap_or_default()` with a
+  comment instead of an `expect`. Serializing `&[Value]` can't fail, and
+  this avoids a second suppression. The tracker `match` lists its remaining
+  variants instead of using `_` (`rust-idioms`). No scope creep. Nothing
+  changed outside "Files to touch" (besides the verifier's plan edit). The
+  only suppressions are the planned cast `#[expect]` and the test-file
+  header.
+- **Checks (re-run by the verifier):** `scripts/check.sh` passed (fmt,
+  clippy, 265 tests with 1 ignored, deps). The crate's tests passed in 3 of
+  3 runs (10 unit, 8 integration, 2 doctests; about 0.8 s for the
+  integration tests). No leftover mpv processes and no socket files; only
+  the clip remains. The skip path printed "skipping" 7 times with 8 passed.
+  `cargo tree` depth 1 is exactly as listed.
+- **Plan inaccuracies:** the seek target above, and check 5's binary path
+  (this cargo's target layout differs; the command is fixed above).
+- **Verdict:** routing paid off. A detailed adapter plan with live-verified
+  mpv facts landed in one cheap run plus one small correction. The one miss
+  was a test value the planner didn't verify against the clip's frame grid.

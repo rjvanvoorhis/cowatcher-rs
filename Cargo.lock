@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "adapter-player-mpv"
+version = "0.1.0"
+dependencies = [
+ "app",
+ "domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "adapter-ws-client"
 version = "0.1.0"
 dependencies = [
