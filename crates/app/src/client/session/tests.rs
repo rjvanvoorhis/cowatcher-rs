@@ -12,9 +12,11 @@ use domain::member::Member;
 use domain::playback::PlaybackState;
 use domain::room::{ActiveMedia, Revision};
 use domain::view::RoomViewParts;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-type Session = ClientSession<Arc<FakeGateway>, Arc<FakePlayer>, Arc<ManualLocalClock>>;
+type Session =
+    ClientSession<Arc<FakeGateway>, Arc<FakePlayer>, Arc<ManualLocalClock>, FixedFingerprinter>;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const FILM_MS: u64 = 5_400_000;
@@ -65,20 +67,20 @@ fn parts() -> Result<RoomViewParts, Box<dyn std::error::Error>> {
     })
 }
 
-async fn fixture_with(fingerprinter: FixedFingerprinter) -> Result<Fx, Box<dyn std::error::Error>> {
-    let gateway = Arc::new(FakeGateway::new(Ok(parts()?)));
+/// Joined (or, for `me == 1`, the host's view), with no copy and no player attached.
+async fn bare(
+    parts: RoomViewParts,
+    fingerprinter: FixedFingerprinter,
+) -> Result<Fx, Box<dyn std::error::Error>> {
+    let gateway = Arc::new(FakeGateway::new(Ok(parts)));
     let player = Arc::new(FakePlayer::new(Millis(FILM_MS)));
     let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
     let session = ClientSession::join(
         gateway.clone(),
-        player.clone(),
         clock.clone(),
         fingerprinter,
-        JoinRequest {
-            code: RoomCode::parse("K7Q2XM")?,
-            name: DisplayName::parse("Bo")?,
-            file: "film.mkv".into(),
-        },
+        RoomCode::parse("K7Q2XM")?,
+        DisplayName::parse("Bo")?,
     )
     .await?;
     Ok(Fx {
@@ -86,6 +88,40 @@ async fn fixture_with(fingerprinter: FixedFingerprinter) -> Result<Fx, Box<dyn s
         player,
         clock,
         session,
+    })
+}
+
+/// `bare`, then picks `film.mkv` and attaches the fixture's player.
+async fn with_player(
+    parts: RoomViewParts,
+    fingerprinter: FixedFingerprinter,
+) -> Result<Fx, Box<dyn std::error::Error>> {
+    let mut fx = bare(parts, fingerprinter).await?;
+    fx.session
+        .handle(ClientInput::PickCopy("film.mkv".into()))
+        .await?;
+    fx.session.attach_player(fx.player.clone()).await?;
+    Ok(fx)
+}
+
+async fn fixture_with(fingerprinter: FixedFingerprinter) -> Result<Fx, Box<dyn std::error::Error>> {
+    with_player(parts()?, fingerprinter).await
+}
+
+fn parts_as(me: u64) -> Result<RoomViewParts, Box<dyn std::error::Error>> {
+    let mut parts = parts()?;
+    parts.me = MemberId(me);
+    Ok(parts)
+}
+
+fn new_file_fingerprinter() -> Result<FixedFingerprinter, MediaError> {
+    Ok(FixedFingerprinter::new(fp("film")?).with("new.mkv", fp("new")?))
+}
+
+fn share_new() -> Result<ClientInput, Box<dyn std::error::Error>> {
+    Ok(ClientInput::Share {
+        file: "new.mkv".into(),
+        title: MediaTitle::parse("New")?,
     })
 }
 
@@ -329,7 +365,7 @@ async fn k_stale_update_changes_nothing() -> TestResult {
 }
 
 #[tokio::test]
-async fn l_other_media_holds_the_player_paused() -> TestResult {
+async fn l_other_media_closes_the_player() -> TestResult {
     let mut fx = synced().await?;
     fx.player.set_status(status(0, false));
     let other_paused = playback_changed(
@@ -345,7 +381,8 @@ async fn l_other_media_holds_the_player_paused() -> TestResult {
         })
     );
     assert!(!fx.session.active_is_local());
-    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    assert!(!fx.session.has_player());
+    assert_eq!(fx.player.commands(), vec![]);
 
     fx.session
         .handle(ClientInput::Player(PlayerEvent::Resumed))
@@ -405,7 +442,7 @@ async fn o_oldest_sample_is_dropped_beyond_the_cap() -> TestResult {
 }
 
 #[tokio::test]
-async fn p_disconnect_and_exit_end_the_session() -> TestResult {
+async fn p_disconnect_ends_the_session() -> TestResult {
     let mut fx = synced().await?;
     assert_eq!(
         fx.session
@@ -415,7 +452,7 @@ async fn p_disconnect_and_exit_end_the_session() -> TestResult {
     );
     assert_eq!(
         fx.session.handle(ClientInput::PlayerExited).await,
-        Err(SessionError::Player(PlayerError::Exited))
+        Ok(Some(Notice::PlayerClosed))
     );
     fx.gateway.disconnect();
     assert_eq!(
@@ -428,34 +465,32 @@ async fn p_disconnect_and_exit_end_the_session() -> TestResult {
 }
 
 #[tokio::test]
-async fn q_no_active_item_holds_the_player_paused() -> TestResult {
+async fn q_stop_sharing_closes_the_player() -> TestResult {
     let mut fx = synced().await?;
     fx.player.set_status(status(0, false));
     let cleared = update(RoomUpdate::PlaybackChanged {
         active: None,
         revision: Revision(5),
     });
-    fx.session.handle(cleared).await?;
-    assert_eq!(fx.player.commands(), vec![PlayerCommand::Pause]);
+    assert_eq!(fx.session.handle(cleared).await?, None);
+    assert!(!fx.session.has_player());
+    assert!(!fx.session.wants_player());
     Ok(())
 }
 
 #[tokio::test]
-async fn r_fingerprint_failure_fails_the_join() -> TestResult {
-    let gateway = Arc::new(FakeGateway::new(Ok(parts()?)));
-    let result = ClientSession::join(
-        gateway,
-        Arc::new(FakePlayer::new(Millis(FILM_MS))),
-        Arc::new(ManualLocalClock::new(LocalInstant(1_000))),
-        FixedFingerprinter::failing("x"),
-        JoinRequest {
-            code: RoomCode::parse("K7Q2XM")?,
-            name: DisplayName::parse("Bo")?,
-            file: "film.mkv".into(),
-        },
-    )
-    .await;
-    assert!(matches!(result, Err(SessionError::Fingerprint(_))));
+async fn r_fingerprint_failure_is_a_notice() -> TestResult {
+    let mut fx = bare(parts()?, FixedFingerprinter::failing("x")).await?;
+    let notice = fx
+        .session
+        .handle(ClientInput::PickCopy("film.mkv".into()))
+        .await?;
+    assert!(matches!(
+        notice,
+        Some(Notice::CannotWatch(WatchError::Fingerprint(_)))
+    ));
+    assert_eq!(fx.session.local_media(), None);
+    assert!(!fx.session.wants_player());
     Ok(())
 }
 
@@ -568,11 +603,12 @@ async fn ud_long_chat_is_cut_by_chars() -> TestResult {
 }
 
 #[tokio::test]
-async fn ue_overlay_exit_ends_the_session() -> TestResult {
+async fn ue_overlay_exit_closes_the_player() -> TestResult {
     let mut fx = synced().await?;
     fx.player.exit();
     let input = ClientInput::Server(ServerEvent::Chat(chat_from(1, "Ana", "hi")?));
-    assert!(fx.session.handle(input).await.is_err());
+    assert_eq!(fx.session.handle(input).await?, Some(Notice::PlayerClosed));
+    assert!(!fx.session.has_player());
     Ok(())
 }
 
@@ -720,6 +756,7 @@ async fn zb_rejoined_with_another_item_is_a_mismatch() -> TestResult {
             active: fp("other")?
         })
     );
+    assert!(!fx.session.has_player());
     Ok(())
 }
 
@@ -774,5 +811,310 @@ async fn ze_rejoined_sends_a_ping_burst() -> TestResult {
         fx.gateway.calls(),
         vec![GatewayCall::Ping(LocalInstant(1_200)); INITIAL_PINGS]
     );
+    Ok(())
+}
+
+fn paused_new() -> Result<ClientInput, Box<dyn std::error::Error>> {
+    playback_changed("new", PlaybackState::paused(Millis(0), Millis(FILM_MS))?, 6)
+}
+
+#[tokio::test]
+async fn zf_host_share_without_a_player_waits_for_one() -> TestResult {
+    let mut fx = bare(parts_as(1)?, new_file_fingerprinter()?).await?;
+    let _ = fx.gateway.take_calls();
+    assert_eq!(fx.session.handle(share_new()?).await?, None);
+    assert_eq!(fx.gateway.calls(), vec![]);
+    assert!(fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zg_attaching_finishes_the_share() -> TestResult {
+    let mut fx = bare(parts_as(1)?, new_file_fingerprinter()?).await?;
+    let _ = fx.gateway.take_calls();
+    fx.session.handle(share_new()?).await?;
+    let player = Arc::new(FakePlayer::new(Millis(7_000)));
+    assert_eq!(fx.session.attach_player(player.clone()).await?, None);
+    assert_eq!(
+        fx.gateway.calls(),
+        vec![
+            GatewayCall::AddMedia(item("new", "New", 7_000)?),
+            GatewayCall::SelectMedia(Some(fp("new")?)),
+        ]
+    );
+    assert_eq!(player.loaded(), vec![PathBuf::from("new.mkv")]);
+    assert!(!fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zh_resharing_a_listed_file_only_selects_it() -> TestResult {
+    let mut fx = bare(parts_as(1)?, new_file_fingerprinter()?).await?;
+    let _ = fx.gateway.take_calls();
+    let share = ClientInput::Share {
+        file: "film.mkv".into(),
+        title: MediaTitle::parse("Film")?,
+    };
+    assert_eq!(fx.session.handle(share).await?, None);
+    assert_eq!(
+        fx.gateway.calls(),
+        vec![GatewayCall::SelectMedia(Some(fp("film")?))]
+    );
+    assert!(fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zi_sharing_with_a_player_open_reuses_it() -> TestResult {
+    let mut fx = with_player(parts_as(1)?, new_file_fingerprinter()?).await?;
+    let _ = fx.gateway.take_calls();
+    assert_eq!(fx.session.handle(share_new()?).await?, None);
+    assert_eq!(
+        fx.player.loaded(),
+        vec![PathBuf::from("film.mkv"), PathBuf::from("new.mkv")]
+    );
+    assert_eq!(
+        fx.gateway.calls(),
+        vec![
+            GatewayCall::AddMedia(item("new", "New", FILM_MS)?),
+            GatewayCall::SelectMedia(Some(fp("new")?)),
+        ]
+    );
+    assert!(fx.session.has_player());
+    assert!(!fx.session.wants_player());
+
+    let added = update(RoomUpdate::MediaAdded {
+        item: item("new", "New", FILM_MS)?,
+        revision: Revision(5),
+    });
+    assert_eq!(fx.session.handle(added).await?, None);
+    assert_eq!(fx.session.handle(paused_new()?).await?, None);
+    assert_eq!(fx.player.loaded().len(), 2);
+    assert!(fx.session.has_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zj_a_guest_cannot_share() -> TestResult {
+    let mut fx = bare(parts()?, new_file_fingerprinter()?).await?;
+    let _ = fx.gateway.take_calls();
+    let notice = fx.session.handle(share_new()?).await?;
+    assert!(matches!(
+        notice,
+        Some(Notice::Rejected(Rejection {
+            reason: RejectReason::NotHost,
+            ..
+        }))
+    ));
+    assert_eq!(fx.gateway.calls(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zk_picking_a_matching_copy_wants_a_player() -> TestResult {
+    let mut fx = bare(parts()?, FixedFingerprinter::new(fp("film")?)).await?;
+    let notice = fx
+        .session
+        .handle(ClientInput::PickCopy("film.mkv".into()))
+        .await?;
+    assert_eq!(notice, None);
+    assert!(fx.session.wants_player());
+    fx.clock.set(LocalInstant(1_200));
+    fx.session.handle(pong(1_000, 50_120)).await?;
+    fx.session.attach_player(fx.player.clone()).await?;
+    let _ = fx.player.take_commands();
+    fx.clock.set(LocalInstant(10_980));
+    fx.session.handle(play(5)?).await?;
+    assert_eq!(
+        fx.player.commands(),
+        vec![PlayerCommand::Seek(Millis(10_000)), PlayerCommand::Resume]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zl_picking_another_file_is_a_mismatch() -> TestResult {
+    let fingerprinter = FixedFingerprinter::new(fp("film")?).with("other.mkv", fp("other")?);
+    let mut fx = bare(parts()?, fingerprinter).await?;
+    let notice = fx
+        .session
+        .handle(ClientInput::PickCopy("other.mkv".into()))
+        .await?;
+    assert_eq!(
+        notice,
+        Some(Notice::MediaMismatch {
+            active: fp("film")?
+        })
+    );
+    assert!(!fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zm_a_copy_waits_for_an_active_item() -> TestResult {
+    let mut room = parts()?;
+    room.active = None;
+    let mut fx = bare(room, FixedFingerprinter::new(fp("film")?)).await?;
+    let notice = fx
+        .session
+        .handle(ClientInput::PickCopy("film.mkv".into()))
+        .await?;
+    assert_eq!(notice, None);
+    assert!(!fx.session.wants_player());
+    let film = playback_changed(
+        "film",
+        PlaybackState::paused(Millis(0), Millis(FILM_MS))?,
+        5,
+    )?;
+    assert_eq!(fx.session.handle(film).await?, None);
+    assert!(fx.session.wants_player());
+    Ok(())
+}
+
+/// Synced, the room playing, the player open; then the user closes the player.
+async fn closed_while_playing() -> Result<Fx, Box<dyn std::error::Error>> {
+    let mut fx = synced().await?;
+    fx.session.handle(play(5)?).await?;
+    let notice = fx.session.handle(ClientInput::PlayerExited).await?;
+    assert_eq!(notice, Some(Notice::PlayerClosed));
+    Ok(fx)
+}
+
+#[tokio::test]
+async fn zn_closing_the_player_pauses_a_playing_room() -> TestResult {
+    let mut fx = closed_while_playing().await?;
+    assert_eq!(
+        fx.gateway.calls().last(),
+        Some(&GatewayCall::Intent(PlaybackIntent::Pause))
+    );
+    assert!(!fx.session.has_player());
+    assert!(!fx.session.wants_player());
+    assert_eq!(fx.session.handle(ClientInput::OpenPlayer).await?, None);
+    assert!(fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zo_closing_the_player_of_a_paused_room_sends_nothing() -> TestResult {
+    let mut fx = synced().await?;
+    let notice = fx.session.handle(ClientInput::PlayerExited).await?;
+    assert_eq!(notice, Some(Notice::PlayerClosed));
+    assert_eq!(intents(&fx), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zp_a_second_exit_is_stale() -> TestResult {
+    let mut fx = closed_while_playing().await?;
+    let _ = fx.gateway.take_calls();
+    assert_eq!(fx.session.handle(ClientInput::PlayerExited).await?, None);
+    assert_eq!(fx.gateway.calls(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zq_a_new_active_item_clears_the_dismissal() -> TestResult {
+    let mut fx = closed_while_playing().await?;
+    let other = playback_changed(
+        "other",
+        PlaybackState::paused(Millis(0), Millis(3_000_000))?,
+        6,
+    )?;
+    assert_eq!(
+        fx.session.handle(other).await?,
+        Some(Notice::MediaMismatch {
+            active: fp("other")?
+        })
+    );
+    let film = playback_changed(
+        "film",
+        PlaybackState::paused(Millis(0), Millis(FILM_MS))?,
+        7,
+    )?;
+    assert_eq!(fx.session.handle(film).await?, None);
+    assert!(fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zr_a_load_failure_forgets_the_copy() -> TestResult {
+    let mut fx = bare(parts()?, FixedFingerprinter::new(fp("film")?)).await?;
+    fx.session
+        .handle(ClientInput::PickCopy("film.mkv".into()))
+        .await?;
+    fx.player.fail_load();
+    let notice = fx.session.attach_player(fx.player.clone()).await?;
+    assert_eq!(
+        notice,
+        Some(Notice::CannotWatch(WatchError::Player(
+            PlayerError::Failed("load".to_owned())
+        )))
+    );
+    assert!(!fx.session.has_player());
+    assert!(!fx.session.wants_player());
+    assert_eq!(fx.session.local_media(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zs_a_failed_launch_stops_asking_until_reopened() -> TestResult {
+    let mut fx = bare(parts()?, FixedFingerprinter::new(fp("film")?)).await?;
+    fx.session
+        .handle(ClientInput::PickCopy("film.mkv".into()))
+        .await?;
+    assert!(fx.session.wants_player());
+    let notice = fx
+        .session
+        .player_failed(PlayerError::Failed("no mpv".to_owned()));
+    assert!(matches!(notice, Notice::CannotWatch(WatchError::Player(_))));
+    assert!(!fx.session.wants_player());
+    fx.session.handle(ClientInput::OpenPlayer).await?;
+    assert!(fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zt_sharing_offline_is_not_connected() -> TestResult {
+    let mut fx = bare(parts_as(1)?, new_file_fingerprinter()?).await?;
+    lost(&mut fx).await?;
+    let _ = fx.gateway.take_calls();
+    assert_eq!(
+        fx.session.handle(share_new()?).await?,
+        Some(Notice::NotConnected)
+    );
+    assert_eq!(fx.gateway.calls(), vec![]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zu_a_zero_duration_share_is_a_notice() -> TestResult {
+    let mut fx = bare(parts_as(1)?, new_file_fingerprinter()?).await?;
+    let _ = fx.gateway.take_calls();
+    fx.session.handle(share_new()?).await?;
+    let notice = fx
+        .session
+        .attach_player(Arc::new(FakePlayer::new(Millis(0))))
+        .await?;
+    assert_eq!(
+        notice,
+        Some(Notice::CannotWatch(WatchError::Media(
+            MediaError::ZeroDuration
+        )))
+    );
+    assert_eq!(fx.gateway.calls(), vec![]);
+    assert!(!fx.session.has_player());
+    assert!(!fx.session.wants_player());
+    Ok(())
+}
+
+#[tokio::test]
+async fn zv_an_exited_player_is_noticed_on_the_next_tick() -> TestResult {
+    let mut fx = synced().await?;
+    fx.player.exit();
+    assert_eq!(
+        fx.session.handle(ClientInput::Tick).await?,
+        Some(Notice::PlayerClosed)
+    );
+    assert!(!fx.session.has_player());
     Ok(())
 }

@@ -219,6 +219,7 @@ struct PlayerState {
     commands: Vec<PlayerCommand>,
     shown: Vec<(String, Millis)>,
     show_text_fails: bool,
+    load_fails: bool,
     exited: bool,
 }
 
@@ -278,6 +279,7 @@ impl FakePlayer {
                 commands: Vec::new(),
                 shown: Vec::new(),
                 show_text_fails: false,
+                load_fails: false,
                 exited: false,
             }),
         }
@@ -312,6 +314,11 @@ impl FakePlayer {
         lock(&self.state).show_text_fails = true;
     }
 
+    /// From now on `load` fails with `Failed` without recording the path.
+    pub fn fail_load(&self) {
+        lock(&self.state).load_fails = true;
+    }
+
     /// Overrides the status the player reports.
     pub fn set_status(&self, status: PlayerStatus) {
         lock(&self.state).status = status;
@@ -328,6 +335,8 @@ impl MediaPlayer for FakePlayer {
         let mut state = lock(&self.state);
         let result = if state.exited {
             Err(PlayerError::Exited)
+        } else if state.load_fails {
+            Err(PlayerError::Failed("load".to_owned()))
         } else {
             state.loaded.push(path.to_path_buf());
             state.status = PAUSED_AT_START;
@@ -382,7 +391,8 @@ impl MediaPlayer for FakePlayer {
     }
 }
 
-/// A fingerprinter that returns the same answer for any path.
+/// A fingerprinter that returns the same answer for any path, except paths
+/// given their own answer with [`FixedFingerprinter::with`].
 ///
 /// # Examples
 ///
@@ -396,7 +406,11 @@ impl MediaPlayer for FakePlayer {
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let fp = MediaFingerprint::parse("film")?;
 /// let ok = FixedFingerprinter::new(fp.clone());
-/// assert_eq!(ok.fingerprint(Path::new("any")).await, Ok(fp));
+/// assert_eq!(ok.fingerprint(Path::new("any")).await, Ok(fp.clone()));
+/// let other = MediaFingerprint::parse("other")?;
+/// let two = ok.with("other.mkv", other.clone());
+/// assert_eq!(two.fingerprint(Path::new("other.mkv")).await, Ok(other));
+/// assert_eq!(two.fingerprint(Path::new("any")).await, Ok(fp));
 /// let bad = FixedFingerprinter::failing("x");
 /// assert_eq!(bad.fingerprint(Path::new("any")).await, Err(FingerprintError("x".into())));
 /// # Ok(())
@@ -405,6 +419,7 @@ impl MediaPlayer for FakePlayer {
 #[derive(Debug, Clone)]
 pub struct FixedFingerprinter {
     result: Result<MediaFingerprint, FingerprintError>,
+    overrides: Vec<(PathBuf, MediaFingerprint)>,
 }
 
 impl FixedFingerprinter {
@@ -413,6 +428,7 @@ impl FixedFingerprinter {
     pub fn new(fingerprint: MediaFingerprint) -> Self {
         FixedFingerprinter {
             result: Ok(fingerprint),
+            overrides: Vec::new(),
         }
     }
 
@@ -421,15 +437,27 @@ impl FixedFingerprinter {
     pub fn failing(reason: &str) -> Self {
         FixedFingerprinter {
             result: Err(FingerprintError(reason.into())),
+            overrides: Vec::new(),
         }
+    }
+
+    /// From now on `path` fingerprints as `fingerprint`; other paths keep the default answer.
+    #[must_use]
+    pub fn with(mut self, path: impl Into<PathBuf>, fingerprint: MediaFingerprint) -> Self {
+        self.overrides.push((path.into(), fingerprint));
+        self
     }
 }
 
 impl MediaFingerprinter for FixedFingerprinter {
     fn fingerprint(
         &self,
-        _path: &Path,
+        path: &Path,
     ) -> impl Future<Output = Result<MediaFingerprint, FingerprintError>> + Send {
-        ready(self.result.clone())
+        let found = self.overrides.iter().rev().find(|(p, _)| p == path);
+        ready(match found {
+            Some((_, fingerprint)) => Ok(fingerprint.clone()),
+            None => self.result.clone(),
+        })
     }
 }

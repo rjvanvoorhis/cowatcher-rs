@@ -5,7 +5,7 @@
 
 use super::ports::{
     FingerprintError, GatewayError, LocalClock, MediaFingerprinter, MediaPlayer, PlayerError,
-    Rejection, ServerEvent, SessionGateway,
+    RejectReason, Rejection, ServerEvent, SessionGateway,
 };
 use domain::chat::{ChatMessage, ChatText};
 use domain::clock::{ClockOffset, TimeSample};
@@ -16,8 +16,7 @@ use domain::markup;
 use domain::media::{MediaError, MediaFingerprint, MediaItem, MediaTitle};
 use domain::member::{DisplayName, Member};
 use domain::pending::PendingRequests;
-use domain::playback::PlaybackIntent;
-use domain::room::ActiveMedia;
+use domain::playback::{Phase, PlaybackIntent};
 use domain::time::{LocalInstant, Millis, ServerInstant};
 use domain::view::{Applied, RoomUpdate, RoomView, ViewError};
 use std::path::PathBuf;
@@ -61,6 +60,12 @@ pub enum ClientInput {
     SelectMedia(Option<MediaFingerprint>),
     /// The user typed a chat message.
     Chat(ChatText),
+    /// The host shares this file: added to the room if new, then made active.
+    Share { file: PathBuf, title: MediaTitle },
+    /// The user's own copy of what the room plays (or will play).
+    PickCopy(PathBuf),
+    /// Reopen the player the user closed.
+    OpenPlayer,
     /// The caller's periodic timer (about once a second; the session doesn't care exactly).
     Tick,
 }
@@ -84,6 +89,21 @@ pub enum Notice {
     MemberDropped { member: Member },
     /// Another member's connection is back.
     MemberBack { member: Member },
+    /// The user closed the player (the room was paused if it was playing).
+    PlayerClosed,
+    /// The chosen file can't be watched; the session goes on.
+    CannotWatch(WatchError),
+}
+
+/// Why a chosen file can't be watched.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WatchError {
+    #[error(transparent)]
+    Fingerprint(#[from] FingerprintError),
+    #[error(transparent)]
+    Player(#[from] PlayerError),
+    #[error(transparent)]
+    Media(#[from] MediaError),
 }
 
 /// Why a session failed or ended.
@@ -101,30 +121,33 @@ pub enum SessionError {
     View(#[from] ViewError),
 }
 
-/// What the host supplies to create a room.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateRequest {
-    pub name: DisplayName,
-    pub title: MediaTitle,
-    pub file: PathBuf,
-}
-
-/// What a joiner supplies to join a room.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JoinRequest {
-    pub code: RoomCode,
-    pub name: DisplayName,
-    pub file: PathBuf,
+/// What a loaded-or-loadable local file is: where it is and what it fingerprints as.
+#[derive(Debug, Clone)]
+struct LocalCopy {
+    path: PathBuf,
+    fingerprint: MediaFingerprint,
 }
 
 /// One client's session in one room.
-pub struct ClientSession<G, P, C> {
+///
+/// The player is optional: a session starts without one and asks for one
+/// through [`ClientSession::wants_player`]; the caller opens it and hands it
+/// over with [`ClientSession::attach_player`].
+pub struct ClientSession<G, P, C, F> {
     gateway: G,
-    player: P,
     clock: C,
+    fingerprinter: F,
+    player: Option<P>,
+    /// The file the user shared or picked.
+    copy: Option<LocalCopy>,
+    /// What the open player has loaded (`None` without a player).
+    loaded: Option<MediaFingerprint>,
+    /// A shared file not yet in the room's list: added with the player's duration once loaded.
+    pending_share: Option<MediaTitle>,
+    /// The user closed the player; not reopened until `OpenPlayer`, a new
+    /// share or pick, or a new active item.
+    dismissed: bool,
     view: RoomView,
-    /// The loaded file's fingerprint.
-    local: MediaFingerprint,
     echo: EchoFilter,
     pending: PendingRequests,
     samples: Vec<TimeSample>,
@@ -134,28 +157,33 @@ pub struct ClientSession<G, P, C> {
     online: bool,
 }
 
-impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> ClientSession<G, P, C> {
-    /// Creates a room, adds the local file as its item and selects it,
-    /// then starts the clock pings. The player is loaded first (its duration
-    /// is part of the item).
+impl<G, P, C, F> ClientSession<G, P, C, F>
+where
+    G: SessionGateway + Sync,
+    P: MediaPlayer + Sync,
+    C: LocalClock + Sync,
+    F: MediaFingerprinter + Sync,
+{
+    /// Creates a room and starts the clock pings. There is no player and no
+    /// file yet: the host shares one later with [`ClientInput::Share`].
+    ///
+    /// `P` is not inferable from the arguments; name it, as the examples do.
     ///
     /// # Examples
     ///
     /// ```
-    /// use app::client::session::{ClientSession, CreateRequest, INITIAL_PINGS};
+    /// use app::client::session::{ClientSession, INITIAL_PINGS};
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
     /// use domain::ids::{MemberId, RoomCode};
-    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::media::MediaFingerprint;
     /// use domain::member::{DisplayName, Member};
     /// use domain::room::Revision;
-    /// use domain::time::{LocalInstant, Millis};
+    /// use domain::time::LocalInstant;
     /// use domain::view::RoomViewParts;
     /// use std::sync::Arc;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let film = MediaFingerprint::parse("film")?;
-    /// let item = MediaItem::new(film.clone(), MediaTitle::parse("Film")?, Millis(5_400_000))?;
     /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
     /// let gateway = Arc::new(FakeGateway::new(Ok(RoomViewParts {
     ///     disconnected: vec![],
@@ -168,89 +196,71 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///     active: None,
     ///     chat: vec![],
     /// })));
-    /// let session = ClientSession::create(
+    /// let session = ClientSession::<_, Arc<FakePlayer>, _, _>::create(
     ///     gateway.clone(),
-    ///     FakePlayer::new(Millis(5_400_000)),
     ///     ManualLocalClock::new(LocalInstant(1_000)),
-    ///     FixedFingerprinter::new(film.clone()),
-    ///     CreateRequest { name: ana.name.clone(), title: MediaTitle::parse("Film")?, file: "film.mkv".into() },
+    ///     FixedFingerprinter::new(MediaFingerprint::parse("film")?),
+    ///     ana.name.clone(),
     /// )
     /// .await?;
-    /// let mut expected = vec![
-    ///     GatewayCall::CreateRoom { name: ana.name },
-    ///     GatewayCall::AddMedia(item),
-    ///     GatewayCall::SelectMedia(Some(film)),
-    /// ];
+    /// let mut expected = vec![GatewayCall::CreateRoom { name: ana.name }];
     /// expected.extend(vec![GatewayCall::Ping(LocalInstant(1_000)); INITIAL_PINGS]);
     /// assert_eq!(gateway.calls(), expected);
     /// assert!(session.view().is_host());
+    /// assert!(!session.wants_player());
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// # Errors
     ///
-    /// [`SessionError::Media`] if the player reports a zero duration (no
-    /// gateway call is made), and the other variants when the player,
-    /// fingerprinter, or gateway fail.
+    /// [`SessionError::Gateway`] if the server refuses or the connection is
+    /// down, and [`SessionError::View`] if the snapshot is invalid.
     ///
     /// ```
-    /// use app::client::session::{ClientSession, CreateRequest, SessionError};
     /// use app::client::ports::GatewayError;
+    /// use app::client::session::{ClientSession, SessionError};
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
-    /// use domain::media::{MediaError, MediaFingerprint, MediaTitle};
+    /// use domain::media::MediaFingerprint;
     /// use domain::member::DisplayName;
-    /// use domain::time::{LocalInstant, Millis};
+    /// use domain::time::LocalInstant;
     /// use std::sync::Arc;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let gateway = Arc::new(FakeGateway::new(Err(GatewayError::Disconnected)));
-    /// let result = ClientSession::create(
-    ///     gateway.clone(),
-    ///     FakePlayer::new(Millis(0)),
+    /// let result = ClientSession::<_, Arc<FakePlayer>, _, _>::create(
+    ///     Arc::new(FakeGateway::new(Err(GatewayError::Disconnected))),
     ///     ManualLocalClock::new(LocalInstant(1_000)),
     ///     FixedFingerprinter::new(MediaFingerprint::parse("film")?),
-    ///     CreateRequest { name: DisplayName::parse("Ana")?, title: MediaTitle::parse("Film")?, file: "film.mkv".into() },
+    ///     DisplayName::parse("Ana")?,
     /// )
     /// .await;
-    /// assert!(matches!(result, Err(SessionError::Media(MediaError::ZeroDuration))));
-    /// assert!(gateway.calls().is_empty());
+    /// assert!(matches!(result, Err(SessionError::Gateway(GatewayError::Disconnected))));
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn create<F: MediaFingerprinter + Sync>(
+    pub async fn create(
         gateway: G,
-        player: P,
         clock: C,
         fingerprinter: F,
-        request: CreateRequest,
+        name: DisplayName,
     ) -> Result<Self, SessionError> {
-        let duration = player.load(&request.file).await?;
-        let local = fingerprinter.fingerprint(&request.file).await?;
-        let item = MediaItem::new(local.clone(), request.title, duration)?;
-        let parts = gateway.create_room(request.name).await?;
+        let parts = gateway.create_room(name).await?;
         let view = RoomView::new(parts)?;
         let last_ping = clock.now();
-        let mut session = Self::build(gateway, player, clock, view, local, last_ping);
-        session.gateway.add_media(item).await?;
-        session.pending.sent();
-        session
-            .gateway
-            .select_media(Some(session.local.clone()))
-            .await?;
-        session.pending.sent();
+        let mut session = Self::build(gateway, clock, fingerprinter, view, last_ping);
         session.ping_burst().await?;
         Ok(session)
     }
 
-    /// Joins a room first and opens the local file second, so a wrong code
-    /// fails before the player starts. Then starts the clock pings.
+    /// Joins a room and starts the clock pings. There is no player and no
+    /// file yet: the user picks their copy later with
+    /// [`ClientInput::PickCopy`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use app::client::session::{ClientSession, INITIAL_PINGS, JoinRequest};
+    /// use app::client::session::{ClientSession, INITIAL_PINGS};
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
     /// use domain::ids::{MemberId, RoomCode};
     /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
@@ -259,7 +269,6 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// use domain::room::{ActiveMedia, Revision};
     /// use domain::time::{LocalInstant, Millis};
     /// use domain::view::RoomViewParts;
-    /// use std::path::PathBuf;
     /// use std::sync::Arc;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
@@ -282,74 +291,209 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///     active: Some(ActiveMedia::new(film.clone(), PlaybackState::paused(Millis(0), Millis(5_400_000))?)),
     ///     chat: vec![],
     /// })));
-    /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
-    /// let session = ClientSession::join(
+    /// let session = ClientSession::<_, Arc<FakePlayer>, _, _>::join(
     ///     gateway.clone(),
-    ///     player.clone(),
     ///     ManualLocalClock::new(LocalInstant(1_000)),
     ///     FixedFingerprinter::new(film),
-    ///     JoinRequest { code: code.clone(), name: bo.clone(), file: "film.mkv".into() },
+    ///     code.clone(),
+    ///     bo.clone(),
     /// )
     /// .await?;
     /// let mut expected = vec![GatewayCall::JoinRoom { code, name: bo }];
     /// expected.extend(vec![GatewayCall::Ping(LocalInstant(1_000)); INITIAL_PINGS]);
     /// assert_eq!(gateway.calls(), expected);
-    /// assert_eq!(player.loaded(), vec![PathBuf::from("film.mkv")]);
     /// assert_eq!(session.offset(), None);
-    /// assert!(session.active_is_local());
+    /// assert!(!session.active_is_local());
+    /// assert!(!session.wants_player());
     /// # Ok(())
     /// # }
     /// ```
     ///
     /// # Errors
     ///
-    /// [`SessionError::Gateway`] if the server refuses (the player is not
-    /// loaded then), and the other variants when the snapshot, player, or
-    /// fingerprinter fail.
+    /// [`SessionError::Gateway`] if the server refuses, and
+    /// [`SessionError::View`] if the snapshot is invalid.
     ///
     /// ```
     /// use app::client::ports::{GatewayError, RejectReason, Rejection};
-    /// use app::client::session::{ClientSession, JoinRequest, SessionError};
+    /// use app::client::session::{ClientSession, SessionError};
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
     /// use domain::ids::RoomCode;
     /// use domain::media::MediaFingerprint;
     /// use domain::member::DisplayName;
-    /// use domain::time::{LocalInstant, Millis};
+    /// use domain::time::LocalInstant;
     /// use std::sync::Arc;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let refusal = Rejection { reason: RejectReason::RoomNotFound, message: "no such room".into() };
-    /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
-    /// let result = ClientSession::join(
+    /// let result = ClientSession::<_, Arc<FakePlayer>, _, _>::join(
     ///     Arc::new(FakeGateway::new(Err(GatewayError::Rejected(refusal)))),
-    ///     player.clone(),
     ///     ManualLocalClock::new(LocalInstant(1_000)),
     ///     FixedFingerprinter::new(MediaFingerprint::parse("film")?),
-    ///     JoinRequest { code: RoomCode::parse("K7Q2XM")?, name: DisplayName::parse("Bo")?, file: "film.mkv".into() },
+    ///     RoomCode::parse("K7Q2XM")?,
+    ///     DisplayName::parse("Bo")?,
     /// )
     /// .await;
     /// assert!(matches!(result, Err(SessionError::Gateway(GatewayError::Rejected(_)))));
-    /// assert!(player.loaded().is_empty());
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn join<F: MediaFingerprinter + Sync>(
+    pub async fn join(
         gateway: G,
-        player: P,
         clock: C,
         fingerprinter: F,
-        request: JoinRequest,
+        code: RoomCode,
+        name: DisplayName,
     ) -> Result<Self, SessionError> {
-        let parts = gateway.join_room(request.code, request.name).await?;
+        let parts = gateway.join_room(code, name).await?;
         let view = RoomView::new(parts)?;
-        // The room's item carries the duration; the player's is ignored.
-        player.load(&request.file).await?;
-        let local = fingerprinter.fingerprint(&request.file).await?;
         let last_ping = clock.now();
-        let mut session = Self::build(gateway, player, clock, view, local, last_ping);
+        let mut session = Self::build(gateway, clock, fingerprinter, view, last_ping);
         session.ping_burst().await?;
         Ok(session)
+    }
+
+    /// Hands the session a freshly opened player and loads the user's copy
+    /// into it. If the copy was a pending share, its item is added to the
+    /// room (with the player's duration) and selected. A player closed by the
+    /// user (`PlayerError::Exited`) gives [`Notice::PlayerClosed`].
+    ///
+    /// # Examples
+    ///
+    /// The host shares a new file, the session asks for a player, and
+    /// attaching one adds the item and selects it.
+    ///
+    /// ```
+    /// use app::client::session::{ClientInput, ClientSession, INITIAL_PINGS};
+    /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, GatewayCall, ManualLocalClock};
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::room::Revision;
+    /// use domain::time::{LocalInstant, Millis};
+    /// use domain::view::RoomViewParts;
+    /// use std::path::PathBuf;
+    /// use std::sync::Arc;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let film = MediaFingerprint::parse("film")?;
+    /// let item = MediaItem::new(film.clone(), MediaTitle::parse("Film")?, Millis(5_400_000))?;
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let gateway = Arc::new(FakeGateway::new(Ok(RoomViewParts {
+    ///     disconnected: vec![],
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(1),
+    ///     host: MemberId(1),
+    ///     revision: Revision(0),
+    ///     members: vec![ana.clone()],
+    ///     media: vec![],
+    ///     active: None,
+    ///     chat: vec![],
+    /// })));
+    /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
+    /// let mut session = ClientSession::create(
+    ///     gateway.clone(),
+    ///     ManualLocalClock::new(LocalInstant(1_000)),
+    ///     FixedFingerprinter::new(film.clone()),
+    ///     ana.name,
+    /// )
+    /// .await?;
+    /// let share = ClientInput::Share { file: "film.mkv".into(), title: MediaTitle::parse("Film")? };
+    /// assert_eq!(session.handle(share).await?, None);
+    /// assert!(session.wants_player());
+    ///
+    /// assert_eq!(session.attach_player(player.clone()).await?, None);
+    /// let calls = gateway.calls();
+    /// assert_eq!(
+    ///     calls[1 + INITIAL_PINGS..],
+    ///     [GatewayCall::AddMedia(item), GatewayCall::SelectMedia(Some(film))]
+    /// );
+    /// assert_eq!(player.loaded(), vec![PathBuf::from("film.mkv")]);
+    /// assert!(!session.wants_player());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A file problem is a notice, not an error: a player that fails to load
+    /// gives [`Notice::CannotWatch`], and the session forgets the copy so
+    /// nothing asks for a player again. [`SessionError::Gateway`] if the
+    /// connection is gone while adding the item.
+    ///
+    /// ```
+    /// use app::client::ports::PlayerError;
+    /// use app::client::session::{ClientInput, ClientSession, Notice, WatchError};
+    /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
+    /// use domain::ids::{MemberId, RoomCode};
+    /// use domain::media::{MediaFingerprint, MediaTitle};
+    /// use domain::member::{DisplayName, Member};
+    /// use domain::room::Revision;
+    /// use domain::time::{LocalInstant, Millis};
+    /// use domain::view::RoomViewParts;
+    /// use std::sync::Arc;
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let ana = Member { id: MemberId(1), name: DisplayName::parse("Ana")? };
+    /// let gateway = FakeGateway::new(Ok(RoomViewParts {
+    ///     disconnected: vec![],
+    ///     code: RoomCode::parse("K7Q2XM")?,
+    ///     me: MemberId(1),
+    ///     host: MemberId(1),
+    ///     revision: Revision(0),
+    ///     members: vec![ana.clone()],
+    ///     media: vec![],
+    ///     active: None,
+    ///     chat: vec![],
+    /// }));
+    /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
+    /// player.fail_load();
+    /// let mut session = ClientSession::create(
+    ///     gateway,
+    ///     ManualLocalClock::new(LocalInstant(1_000)),
+    ///     FixedFingerprinter::new(MediaFingerprint::parse("film")?),
+    ///     ana.name,
+    /// )
+    /// .await?;
+    /// let share = ClientInput::Share { file: "film.mkv".into(), title: MediaTitle::parse("Film")? };
+    /// session.handle(share).await?;
+    ///
+    /// let notice = session.attach_player(player).await?;
+    /// assert!(matches!(
+    ///     notice,
+    ///     Some(Notice::CannotWatch(WatchError::Player(PlayerError::Failed(_))))
+    /// ));
+    /// assert!(!session.has_player());
+    /// assert!(!session.wants_player());
+    /// assert_eq!(session.local_media(), None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn attach_player(&mut self, player: P) -> Result<Option<Notice>, SessionError> {
+        self.player = Some(player);
+        self.loaded = None;
+        self.echo = EchoFilter::new();
+        let result = async {
+            let notice = self.load_copy().await?;
+            if notice.is_none() && self.online {
+                self.correct().await?;
+            }
+            Ok(notice)
+        }
+        .await;
+        self.absorb_exit(result).await
+    }
+
+    /// The player could not be started: tells the user and stops asking for
+    /// one until `OpenPlayer`, a new share or pick, or a new active item.
+    #[must_use]
+    pub fn player_failed(&mut self, error: PlayerError) -> Notice {
+        self.dismissed = true;
+        self.pending_share = None;
+        Notice::CannotWatch(error.into())
     }
 
     /// Processes one input: applies it, then corrects the player toward the
@@ -363,7 +507,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///
     /// ```
     /// use app::client::ports::ServerEvent;
-    /// use app::client::session::{ClientInput, ClientSession, JoinRequest};
+    /// use app::client::session::{ClientInput, ClientSession, };
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
     /// use domain::echo::PlayerCommand;
     /// use domain::ids::{MemberId, RoomCode};
@@ -398,12 +542,14 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
     /// let mut session = ClientSession::join(
     ///     gateway,
-    ///     player.clone(),
     ///     clock.clone(),
     ///     FixedFingerprinter::new(film.clone()),
-    ///     JoinRequest { code: RoomCode::parse("K7Q2XM")?, name: bo, file: "film.mkv".into() },
+    ///     RoomCode::parse("K7Q2XM")?,
+    ///     bo,
     /// )
     /// .await?;
+    /// session.handle(ClientInput::PickCopy("film.mkv".into())).await?;
+    /// session.attach_player(player.clone()).await?;
     ///
     /// // A ping answered 200 ms later: offset 49_020 (server - local).
     /// clock.set(LocalInstant(1_200));
@@ -432,7 +578,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///
     /// ```
     /// use app::client::ports::ServerEvent;
-    /// use app::client::session::{ClientInput, ClientSession, JoinRequest, Notice};
+    /// use app::client::session::{ClientInput, ClientSession, Notice};
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
     /// use domain::drift::PlayerStatus;
     /// use domain::echo::PlayerCommand;
@@ -467,12 +613,14 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// let player = Arc::new(FakePlayer::new(Millis(5_400_000)));
     /// let mut session = ClientSession::join(
     ///     FakeGateway::new(Ok(parts.clone())),
-    ///     player.clone(),
     ///     ManualLocalClock::new(LocalInstant(1_000)),
     ///     FixedFingerprinter::new(film),
-    ///     JoinRequest { code: RoomCode::parse("K7Q2XM")?, name: bo, file: "film.mkv".into() },
+    ///     RoomCode::parse("K7Q2XM")?,
+    ///     bo,
     /// )
     /// .await?;
+    /// session.handle(ClientInput::PickCopy("film.mkv".into())).await?;
+    /// session.attach_player(player.clone()).await?;
     ///
     /// // The player was playing when the connection dropped.
     /// player.set_status(PlayerStatus { position: Millis(500), paused: false, seeking: false });
@@ -494,42 +642,81 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// can't follow the server's updates (a missed revision). The session
     /// can't continue after an error.
     pub async fn handle(&mut self, input: ClientInput) -> Result<Option<Notice>, SessionError> {
+        let result = self.step(input).await;
+        self.absorb_exit(result).await
+    }
+
+    /// A player call that found the player gone means the user closed it.
+    async fn absorb_exit(
+        &mut self,
+        result: Result<Option<Notice>, SessionError>,
+    ) -> Result<Option<Notice>, SessionError> {
+        match result {
+            Err(SessionError::Player(PlayerError::Exited)) if self.player.is_some() => {
+                self.player_closed().await
+            }
+            other => other,
+        }
+    }
+
+    async fn step(&mut self, input: ClientInput) -> Result<Option<Notice>, SessionError> {
         let notice = match input {
             ClientInput::Player(event) => {
+                if self.player.is_none() {
+                    return Ok(None);
+                }
                 self.on_player_event(event).await?;
                 return Ok(None); // no correction after
             }
-            ClientInput::PlayerExited => return Err(PlayerError::Exited.into()),
+            ClientInput::PlayerExited => {
+                if self.player.is_none() {
+                    return Ok(None); // stale
+                }
+                return self.player_closed().await; // no correction after
+            }
             ClientInput::Server(ServerEvent::Disconnected) => {
                 return Err(GatewayError::Disconnected.into());
             }
             ClientInput::Server(ServerEvent::ConnectionLost) => {
                 self.online = false;
-                let status = self.player.status().await?;
-                if !status.paused {
-                    self.echo.expect(PlayerCommand::Pause, self.clock.now());
-                    self.player.command(PlayerCommand::Pause).await?;
+                if let Some(player) = &self.player {
+                    let status = player.status().await?;
+                    if !status.paused {
+                        self.echo.expect(PlayerCommand::Pause, self.clock.now());
+                        player.command(PlayerCommand::Pause).await?;
+                    }
                 }
                 return Ok(Some(Notice::ConnectionLost));
             }
             ClientInput::Server(ServerEvent::Rejoined(parts)) => {
+                let before = self.view.active().map(|a| a.fingerprint().clone());
                 self.view = RoomView::new(parts)?;
                 self.pending = PendingRequests::new();
                 self.online = true;
                 self.ping_burst().await?;
-                match self.view.active().map(ActiveMedia::fingerprint) {
-                    Some(fp) if *fp != self.local => {
-                        Some(Notice::MediaMismatch { active: fp.clone() })
+                let changed = self.on_active_change(before).await?;
+                if changed.is_some() {
+                    changed
+                } else {
+                    match (self.view.active(), &self.copy) {
+                        (Some(active), Some(copy)) if *active.fingerprint() != copy.fingerprint => {
+                            Some(Notice::MediaMismatch {
+                                active: active.fingerprint().clone(),
+                            })
+                        }
+                        _ => Some(Notice::Rejoined),
                     }
-                    _ => Some(Notice::Rejoined),
                 }
             }
-            ClientInput::Request(_) | ClientInput::SelectMedia(_) | ClientInput::Chat(_)
+            ClientInput::Request(_)
+            | ClientInput::SelectMedia(_)
+            | ClientInput::Chat(_)
+            | ClientInput::Share { .. }
                 if !self.online =>
             {
                 return Ok(Some(Notice::NotConnected));
             }
-            ClientInput::Server(ServerEvent::Update(update)) => self.on_update(update)?,
+            ClientInput::Server(ServerEvent::Update(update)) => self.on_update(update).await?,
             ClientInput::Server(ServerEvent::Accepted { revision }) => {
                 self.pending.accepted(revision);
                 None
@@ -552,12 +739,68 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
                 self.pending.sent();
                 None
             }
+            ClientInput::Share { file, title } => {
+                if !self.view.is_host() {
+                    return Ok(Some(Notice::Rejected(Rejection {
+                        reason: RejectReason::NotHost,
+                        message: "only the host can share a file".into(),
+                    })));
+                }
+                let fingerprint = match self.fingerprinter.fingerprint(&file).await {
+                    Ok(fingerprint) => fingerprint,
+                    Err(e) => return Ok(Some(Notice::CannotWatch(e.into()))),
+                };
+                self.copy = Some(LocalCopy {
+                    path: file,
+                    fingerprint: fingerprint.clone(),
+                });
+                self.dismissed = false;
+                if self
+                    .view
+                    .media()
+                    .iter()
+                    .any(|m| *m.fingerprint() == fingerprint)
+                {
+                    self.pending_share = None;
+                    self.gateway.select_media(Some(fingerprint)).await?;
+                    self.pending.sent();
+                } else {
+                    self.pending_share = Some(title);
+                }
+                self.load_copy().await?
+            }
+            ClientInput::PickCopy(file) => {
+                let fingerprint = match self.fingerprinter.fingerprint(&file).await {
+                    Ok(fingerprint) => fingerprint,
+                    Err(e) => return Ok(Some(Notice::CannotWatch(e.into()))),
+                };
+                self.copy = Some(LocalCopy {
+                    path: file,
+                    fingerprint: fingerprint.clone(),
+                });
+                self.dismissed = false;
+                self.pending_share = None;
+                match self.view.active().map(|a| a.fingerprint().clone()) {
+                    Some(active) if active != fingerprint => {
+                        self.close_player();
+                        Some(Notice::MediaMismatch { active })
+                    }
+                    Some(_) => self.load_copy().await?,
+                    None => None,
+                }
+            }
+            ClientInput::OpenPlayer => {
+                self.dismissed = false;
+                None
+            }
             ClientInput::Server(ServerEvent::Chat(message)) => {
                 match self.view.receive_chat(message.clone()) {
                     Applied::Applied => {
-                        if message.author != self.view.me() {
+                        if message.author != self.view.me()
+                            && let Some(player) = &self.player
+                        {
                             let overlay = overlay_text(&message);
-                            match self.player.show_text(&overlay, CHAT_OVERLAY).await {
+                            match player.show_text(&overlay, CHAT_OVERLAY).await {
                                 Err(PlayerError::Exited) => return Err(PlayerError::Exited.into()),
                                 // Cosmetic: a failed overlay never ends the session.
                                 Ok(()) | Err(PlayerError::Failed(_)) => {}
@@ -613,7 +856,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     ///
     /// ```
     /// use app::client::ports::ServerEvent;
-    /// use app::client::session::{ClientInput, ClientSession, JoinRequest};
+    /// use app::client::session::{ClientInput, ClientSession, };
     /// use app::testing::{FakeGateway, FakePlayer, FixedFingerprinter, ManualLocalClock};
     /// use domain::ids::{MemberId, RoomCode};
     /// use domain::media::{MediaFingerprint, MediaItem, MediaTitle};
@@ -647,12 +890,14 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     /// let clock = Arc::new(ManualLocalClock::new(LocalInstant(1_000)));
     /// let mut session = ClientSession::join(
     ///     gateway,
-    ///     Arc::new(FakePlayer::new(Millis(5_400_000))),
     ///     clock.clone(),
     ///     FixedFingerprinter::new(film),
-    ///     JoinRequest { code: RoomCode::parse("K7Q2XM")?, name: bo, file: "film.mkv".into() },
+    ///     RoomCode::parse("K7Q2XM")?,
+    ///     bo,
     /// )
     /// .await?;
+    /// session.handle(ClientInput::PickCopy("film.mkv".into())).await?;
+    /// session.attach_player(Arc::new(FakePlayer::new(Millis(5_400_000)))).await?;
     ///
     /// // No pong yet, so no offset and no position.
     /// assert_eq!(session.room_position(), None);
@@ -678,19 +923,37 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
         )
     }
 
-    /// The loaded file's fingerprint.
+    /// The fingerprint of the user's own copy, if they shared or picked one.
     #[must_use]
-    pub fn local_media(&self) -> &MediaFingerprint {
-        &self.local
+    pub fn local_media(&self) -> Option<&MediaFingerprint> {
+        self.copy.as_ref().map(|copy| &copy.fingerprint)
     }
 
-    /// Whether the room's active item is the loaded file (the player
-    /// follows the room only then).
+    /// Whether the room's active item is the user's copy (the player
+    /// follows the room only then). False without a copy.
     #[must_use]
     pub fn active_is_local(&self) -> bool {
-        self.view
-            .active()
-            .is_some_and(|active| *active.fingerprint() == self.local)
+        match (self.view.active(), &self.copy) {
+            (Some(active), Some(copy)) => *active.fingerprint() == copy.fingerprint,
+            _ => false,
+        }
+    }
+
+    /// Whether a player is attached.
+    #[must_use]
+    pub fn has_player(&self) -> bool {
+        self.player.is_some()
+    }
+
+    /// Whether the caller should open a player and `attach_player` it: there
+    /// is none, the user hasn't closed it, and there is a copy that matches
+    /// the active item or is about to be shared.
+    #[must_use]
+    pub fn wants_player(&self) -> bool {
+        self.player.is_none()
+            && !self.dismissed
+            && self.copy.is_some()
+            && (self.active_is_local() || self.pending_share.is_some())
     }
 
     /// Whether the connection to the server is up (false while the gateway reconnects).
@@ -701,18 +964,21 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
 
     fn build(
         gateway: G,
-        player: P,
         clock: C,
+        fingerprinter: F,
         view: RoomView,
-        local: MediaFingerprint,
         last_ping: LocalInstant,
     ) -> Self {
         ClientSession {
             gateway,
-            player,
             clock,
+            fingerprinter,
+            player: None,
+            copy: None,
+            loaded: None,
+            pending_share: None,
+            dismissed: false,
             view,
-            local,
             echo: EchoFilter::new(),
             pending: PendingRequests::new(),
             samples: Vec::new(),
@@ -731,7 +997,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
         Ok(())
     }
 
-    fn on_update(&mut self, update: RoomUpdate) -> Result<Option<Notice>, SessionError> {
+    async fn on_update(&mut self, update: RoomUpdate) -> Result<Option<Notice>, SessionError> {
         let before = self.view.active().map(|a| a.fingerprint().clone());
         let presence = match &update {
             RoomUpdate::MemberDisconnected { member, .. } => Some((*member, true)),
@@ -754,13 +1020,96 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
                 Notice::MemberBack { member }
             }));
         }
-        let after = self.view.active().map(ActiveMedia::fingerprint);
-        Ok(match after {
-            Some(fp) if before.as_ref() != Some(fp) && *fp != self.local => {
-                Some(Notice::MediaMismatch { active: fp.clone() })
+        self.on_active_change(before).await
+    }
+
+    /// The active item changed from `before`: reopen for a new item, load a
+    /// matching copy, or close the player.
+    async fn on_active_change(
+        &mut self,
+        before: Option<MediaFingerprint>,
+    ) -> Result<Option<Notice>, SessionError> {
+        let after = self.view.active().map(|a| a.fingerprint().clone());
+        if after == before {
+            return Ok(None);
+        }
+        self.dismissed = false;
+        match (&after, &self.copy) {
+            (Some(fp), Some(copy)) if copy.fingerprint == *fp => self.load_copy().await,
+            (Some(fp), Some(_)) => {
+                self.close_player();
+                Ok(Some(Notice::MediaMismatch { active: fp.clone() }))
             }
-            _ => None,
-        })
+            _ => {
+                // Stopped sharing, or no copy picked yet.
+                self.close_player();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Loads the copy into the open player when it should play and isn't
+    /// loaded; finishes a pending share.
+    async fn load_copy(&mut self) -> Result<Option<Notice>, SessionError> {
+        if !(self.active_is_local() || self.pending_share.is_some()) {
+            return Ok(None);
+        }
+        let (Some(player), Some(copy)) = (self.player.as_ref(), self.copy.as_ref()) else {
+            return Ok(None);
+        };
+        if self.loaded.as_ref() == Some(&copy.fingerprint) {
+            return Ok(None);
+        }
+        let (path, fingerprint) = (copy.path.clone(), copy.fingerprint.clone());
+        let result = player.load(&path).await;
+        let duration = match result {
+            Ok(duration) => duration,
+            Err(PlayerError::Exited) => return Err(PlayerError::Exited.into()), // closed: absorb_exit
+            Err(e) => return Ok(Some(self.drop_copy(e.into()))),
+        };
+        self.loaded = Some(fingerprint.clone());
+        self.echo = EchoFilter::new();
+        if let Some(title) = self.pending_share.take() {
+            let item = match MediaItem::new(fingerprint.clone(), title, duration) {
+                Ok(item) => item,
+                Err(e) => return Ok(Some(self.drop_copy(e.into()))),
+            };
+            self.gateway.add_media(item).await?;
+            self.pending.sent();
+            self.gateway.select_media(Some(fingerprint)).await?;
+            self.pending.sent();
+        }
+        Ok(None)
+    }
+
+    /// The copy can't be played: forget it and close the player (so the loop
+    /// won't reopen it).
+    fn drop_copy(&mut self, error: WatchError) -> Notice {
+        self.copy = None;
+        self.pending_share = None;
+        self.close_player();
+        Notice::CannotWatch(error)
+    }
+
+    /// Dropping the player closes it.
+    fn close_player(&mut self) {
+        self.player = None;
+        self.loaded = None;
+    }
+
+    async fn player_closed(&mut self) -> Result<Option<Notice>, SessionError> {
+        self.close_player();
+        self.dismissed = true;
+        self.pending_share = None;
+        let playing = self
+            .view
+            .active()
+            .is_some_and(|a| matches!(a.playback().phase(), Phase::Playing { .. }));
+        if self.online && self.active_is_local() && playing {
+            self.gateway.send_intent(PlaybackIntent::Pause).await?;
+            self.pending.sent();
+        }
+        Ok(Some(Notice::PlayerClosed))
     }
 
     fn on_pong(&mut self, sent: LocalInstant, server: ServerInstant) {
@@ -802,25 +1151,29 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
     }
 
     /// Drift correction: nudge the player toward the room, unless a command's
-    /// echo or one of our own requests is still unresolved.
+    /// echo or one of our own requests is still unresolved. Does nothing
+    /// without a player.
     async fn correct(&mut self) -> Result<(), SessionError> {
+        let Some(player) = &self.player else {
+            return Ok(());
+        };
         let now = self.clock.now();
         self.echo.expire(now);
         if self.echo.pending() > 0 || !self.pending.is_settled(self.view.revision()) {
             return Ok(());
         }
         let fix = match self.view.active() {
-            Some(active) if *active.fingerprint() == self.local => {
+            Some(active) if self.loaded.as_ref() == Some(active.fingerprint()) => {
                 let Some(offset) = self.offset else {
                     return Ok(()); // no clock estimate yet
                 };
                 let target = *active.playback(); // Copy: no borrow of the view across the await
-                let status = self.player.status().await?;
+                let status = player.status().await?;
                 correction(&target, &offset, now, status)
             }
             // Nothing to follow (no active item, or another file): hold the player paused.
             _ => {
-                let status = self.player.status().await?;
+                let status = player.status().await?;
                 Correction {
                     seek: None,
                     pause: (!status.paused).then_some(true),
@@ -829,7 +1182,7 @@ impl<G: SessionGateway + Sync, P: MediaPlayer + Sync, C: LocalClock + Sync> Clie
         };
         for command in fix.commands() {
             self.echo.expect(command, now);
-            self.player.command(command).await?;
+            player.command(command).await?;
         }
         Ok(())
     }
