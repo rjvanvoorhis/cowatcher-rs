@@ -1,0 +1,5 @@
+# Files that run or are installed on Linux keep LF even in a Windows
+# checkout (core.autocrlf=true would otherwise give them CRLF, and the
+# deploy step pushes the working copy into the container as is).
+*.sh text eol=lf
+deploy/** text eol=lf
