@@ -86,7 +86,12 @@ Python 3 on `PATH`. rustup installs the targets and `llvm-tools` from
 scripts/check.sh      # fmt, clippy (-D warnings), test, dependency direction
 scripts/check.sh -v   # same, with the output of passing steps
 scripts/check-windows.sh   # Windows client for this host (MinGW on Linux, MSVC on Windows): clippy, release build, runtime DLLs
+scripts/build-server.sh    # deployable server: static Linux musl binary via rust-lld (Linux or Windows); prints path and sha256
 ```
+
+Deployment (container, Tailscale Funnel, reverse proxy, passphrase) lives in
+the separate infra repo; this repo provides the binary and
+`deploy/cowatcher-server.service`, the reference systemd unit.
 
 `check.sh` prints one line per passing step and the full output only of a
 failing one; prefer it over running the four commands by hand, and while

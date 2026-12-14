@@ -2,3 +2,11 @@
 # Visual C++ runtime installed (plan 014). MinGW builds do not need this.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The deployed server: a static Linux binary linked by the toolchain's own
+# rust-lld, so it builds the same on Linux and Windows with no C toolchain
+# or cross linker (bin-server has no C dependencies). See
+# scripts/build-server.sh.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "strip=symbols"]

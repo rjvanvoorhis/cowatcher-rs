@@ -1,0 +1,44 @@
+# Reference systemd unit for the Cowatcher server. The infra repo installs
+# it as /etc/systemd/system/cowatcher-server.service, next to:
+#   /usr/local/bin/cowatcher-server   (scripts/build-server.sh)
+#   /etc/cowatcher/env                (root:root 0600)
+# The env file holds COWATCHER_PASSPHRASE and, when a reverse proxy in
+# another container forwards to this one, COWATCHER_BIND (the default,
+# 127.0.0.1:7878, only serves a proxy in the same container). systemd
+# reads it as root before dropping to the dynamic user, so 0600 is enough.
+#
+# Rooms live in memory, so a restart ends every room; clients rejoin
+# automatically but get "room not found".
+
+[Unit]
+Description=Cowatcher server
+Documentation=https://github.com/rjvanvoorhis/cowatcher-rs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/cowatcher-server
+EnvironmentFile=/etc/cowatcher/env
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=2s
+
+# Sandboxing. The server needs only TCP and stdout: no files, no state.
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

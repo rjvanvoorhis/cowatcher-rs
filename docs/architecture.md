@@ -72,8 +72,12 @@ and server (plan 025). Next, in order (each a `/write-plan` ->
    The Windows build itself is done (plans 013, 014):
    `scripts/check-windows.sh` builds the client on Linux or Windows. The
    window is done (first version, plan 020; checked by hand on Linux
-   with two windows and a local server on 2026-12-13). The zip and
-   deployment are still to do, after item 8.
+   with two windows and a local server on 2026-12-13). The zip is still
+   to do, after item 8. Deployment comes first (user decision,
+   2026-12-13; see Decisions, "Server deployment"): this repo's side is
+   [done] (`scripts/build-server.sh`, `deploy/cowatcher-server.service`);
+   the container, Funnel, and reverse proxy are planned in the infra
+   repo and wait for host access.
 7. **Reconnecting** [done] (open question 6, answered; see Decisions). Plan 015
    [done]: domain (seats with a reconnect token and connected/disconnected
    presence, auto-pause, grace expiry) and the server use cases. Plan 016
@@ -995,6 +999,26 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
     latter wraps the UI in an 8px margin the real window doesn't have.
   - Each test holds a shared `GPU` mutex. Several live wgpu devices under
     load crashed Mesa's lavapipe (SIGSEGV) about once per `check.sh` run.
+- **Server deployment** (user decisions, 2026-12-13; not yet applied).
+  - **Split by concern.** The infra repo (`new-proxmox`) owns the
+    container, Tailscale, Funnel, the systemd unit as installed, and the
+    passphrase. This repo owns building the server binary and a reference
+    systemd unit.
+  - **Deploy from Linux or Windows.** The server is a static
+    `x86_64-unknown-linux-musl` binary linked with the toolchain's
+    `rust-lld`, so neither machine needs a C toolchain or cross linker
+    (`bin-server` has no C dependencies; verified on Windows 2026-12-13:
+    a 4.7 MB static-pie ELF in 32 s). It is copied into the container
+    with `pct push`; no CI and no toolchain in the container.
+  - **Funnel goes through a reverse proxy** shared with the owner's other
+    apps, one path each (user decision, 2026-12-13). The proxy strips
+    `/cowatcher`, so the server keeps serving `/ws` and clients use
+    `wss://<node>.<tailnet>.ts.net/cowatcher/ws` (the client takes the URL
+    as typed; no code change). Where the proxy and server run is planned
+    in the infra repo.
+  - **The passphrase** comes from the infra repo's git-ignored `.env`
+    (`COWATCHER_PASSPHRASE`) and is written to a `0600` systemd
+    `EnvironmentFile` without being printed.
 
 ## Open questions
 
@@ -1028,3 +1052,32 @@ Per connection, the server waits for `hello`, then is ready, then in a room.
 11. ~~Markdown in chat~~ Answered: an inline subset, parsed in
     `domain::markup`, rendering only, and stripped in mpv's overlay (see
     Decisions, "Markdown in chat").
+12. **Getting the file to members.** Today each member gets the file out
+    of band (e.g. a Drive link sent separately). The user wants the room
+    to do it (2026-12-13), from the cheapest to the most direct:
+    - *Link sharing:* the host attaches a URL (direct HTTP(S), Dropbox,
+      S3 presigned, Google Drive) to a media item; each client downloads
+      it itself, with resume, and the existing fingerprint check accepts
+      the result. Only the URL crosses the server. Needs a protocol field
+      on the item and a client download port and adapter.
+    - *Direct transfer, peer to peer:* the server relays only connection
+      setup; bytes flow host to member (e.g. a QUIC/WebRTC library with
+      NAT traversal and a relay fallback). Keeps "media bytes never pass
+      through the server", but is a large new dependency.
+    - *Host-served link:* the host's machine serves the file over its own
+      Tailscale Funnel port and shares that as a link (reusing link
+      sharing's downloader). Limited by Funnel's bandwidth.
+    - *Relaying through the server:* rejected unless the rule changes:
+      it breaks "media bytes never pass through the server", and Funnel is
+      not meant for bulk transfer.
+    **For now (user decision, 2026-12-13): nothing is built.** The host
+    posts a Google Drive link in chat, and each member downloads it and
+    picks their copy. A link field would only add convenience (auto
+    download and pick), since chat already carries the link. Leans if it
+    is ever built: download rather than stream into mpv (seeks over the NZ
+    link would rebuffer and desync), into the Downloads folder by default,
+    with no full hash (size and sampled chunks, plus `If-Range` on
+    resume). Before any peer-to-peer work, measure a real transfer to NZ
+    with n0's `sendme` (direct or relayed, throughput, Windows firewall
+    prompt); a router port forward to the host is the cheaper direct
+    alternative.
